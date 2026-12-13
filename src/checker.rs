@@ -563,6 +563,19 @@ pub fn check_program(
                     || *axis != 0
                     || t.domain != Domain::Logits
                 {
+                    let help = if t.shape.len() > 1 && t.shape.first() == Some(&Dim::Fixed(1)) {
+                        format!(
+                            "insert '<reg> = @sq {} 0' before @softmax to remove the batch dimension, then run '@softmax <reg> 0'",
+                            src
+                        )
+                    } else if t.shape.len() == 1 && *axis != 0 {
+                        format!(
+                            "use axis 0 for rank-1 tensors (e.g. '@softmax {} 0')",
+                            src
+                        )
+                    } else {
+                        "ensure input is a rank-1 f32 Logits tensor (use '@sq <reg> 0' if batched) and pass axis 0".to_string()
+                    };
                     return Err(Diagnostic::new(
                         "E_DOMAIN_MISMATCH",
                         line,
@@ -570,7 +583,8 @@ pub fn check_program(
                             "@softmax(axis=0) requires rank-1 f32 Logits tensor, got {}",
                             t
                         ),
-                    ));
+                    )
+                    .with_help(help));
                 }
                 let mut next = t.clone();
                 next.domain = Domain::Probs;
@@ -698,6 +712,19 @@ pub fn check_program(
                 match require_taint {
                     RequireTaint::Clean => {
                         if prev.taint != Taint::Clean {
+                            let help = if allowed_sanitizers.is_empty() {
+                                format!(
+                                    "sink '{}' has no allowed_sanitizers in the host manifest; tainted register '{}' cannot be emitted",
+                                    cap_id, src
+                                )
+                            } else {
+                                format!(
+                                    "insert '<reg> = @sanitize {} <policy>' before '@emit {} <reg>' (allowed policies: {})",
+                                    src,
+                                    cap_id,
+                                    allowed_sanitizers.join(", ")
+                                )
+                            };
                             return Err(Diagnostic::new(
                                 "E_TAINT_LEAK",
                                 line,
@@ -706,13 +733,22 @@ pub fn check_program(
                                     src, prev.taint, cap_id
                                 ),
                             )
-                            .with_help(format!(
-                                "pass '{}' through an approved @sanitize opcode before @emit",
-                                src
-                            )));
+                            .with_help(help));
                         }
                         if let Some(pol) = &prev.sanitized_by {
                             if !allowed_sanitizers.iter().any(|p| p == pol) {
+                                let help = if allowed_sanitizers.is_empty() {
+                                    format!(
+                                        "sink '{}' has no allowed_sanitizers in the host manifest",
+                                        cap_id
+                                    )
+                                } else {
+                                    format!(
+                                        "allowed policies for {}: {}",
+                                        cap_id,
+                                        allowed_sanitizers.join(", ")
+                                    )
+                                };
                                 return Err(Diagnostic::new(
                                     "E_BAD_SANITIZER",
                                     line,
@@ -720,7 +756,8 @@ pub fn check_program(
                                         "sink '{}' does not allow sanitizer policy '{}'",
                                         cap_id, pol
                                     ),
-                                ));
+                                )
+                                .with_help(help));
                             }
                         }
                     }

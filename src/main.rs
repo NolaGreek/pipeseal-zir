@@ -110,6 +110,21 @@ use $s0:  cap.sink.top5_clean
         let err = verify_source(&bad, HOST_MANIFEST).unwrap_err();
         assert_eq!(err.code, "E_TAINT_LEAK");
         assert!(err.message.contains("Tainted"));
+        let help = err.help.as_deref().unwrap_or("");
+        assert!(help.contains("@sanitize %9 <policy>"));
+        assert!(help.contains("topk_bounds(k=5,classes=1000)"));
+    }
+
+    #[test]
+    fn rejects_batched_softmax_with_sq_help() {
+        let bad = VALID_ZIR
+            .replace("%7  = @sq       %6 0\n", "")
+            .replace("%8  = @softmax  %7 0", "%8  = @softmax  %6 1");
+        let err = verify_source(&bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_DOMAIN_MISMATCH");
+        let help = err.help.as_deref().unwrap_or("");
+        assert!(help.contains("@sq %6 0"));
+        assert!(help.contains("@softmax <reg> 0"));
     }
 
     #[test]
