@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Show Rust version
+        run: rustc --version
+      - name: Run zero-dependency parser and security verifier tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+      - name: Verify valid MobileNetV3 SSA IR against host manifest
+        run: cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
+      - name: Inspect verified register types, taint flow, and capability budgets
+        run: cargo run --release -- inspect examples/mobilenet.zir --manifest examples/host.toml
+      - name: Verify negative security rejections fail cleanly
+        run: |
+          ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_taint_leak.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_budget.zir --manifest examples/host.toml
