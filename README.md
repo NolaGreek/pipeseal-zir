@@ -17,7 +17,7 @@ This is an isolated experimental sibling repository to [`pipeseal` v0.1.2](https
 ## Quick Start
 
 ```bash
-# Run all 12 parser, capability, taint, and domain verification tests
+# Run all 13 parser, capability, taint, and domain verification tests
 cargo test
 
 # Verify the MobileNetV3-Small SSA IR against the host capability manifest
