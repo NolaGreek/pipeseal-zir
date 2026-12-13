@@ -33,7 +33,7 @@ jobs:
         run: |
           rustc --version
           python3 -c 'import subprocess, re, sys; m = re.search(r"rustc (\d+)\.(\d+)", subprocess.check_output(["rustc", "--version"], text=True)); v = (int(m.group(1)), int(m.group(2))); assert v >= (1, 95), f"Need Rust >= 1.95, got {v}"'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install CPU PyTorch, torchvision, ONNX, and Pillow
