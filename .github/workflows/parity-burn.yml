@@ -1,0 +1,53 @@
+name: Parity Burn 0.22
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/codegen.rs'
+      - 'examples/mobilenet.zir'
+      - 'examples/host.toml'
+      - 'integration/burn-parity/**'
+      - 'scripts/export_and_golden.py'
+      - '.github/workflows/parity-burn.yml'
+  pull_request:
+    paths:
+      - 'src/codegen.rs'
+      - 'examples/mobilenet.zir'
+      - 'examples/host.toml'
+      - 'integration/burn-parity/**'
+      - 'scripts/export_and_golden.py'
+      - '.github/workflows/parity-burn.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  parity-burn:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Rust >= 1.95 (Burn 0.22 MSRV)
+        run: |
+          rustc --version
+          python3 -c 'import subprocess, re, sys; m = re.search(r"rustc (\d+)\.(\d+)", subprocess.check_output(["rustc", "--version"], text=True)); v = (int(m.group(1)), int(m.group(2))); assert v >= (1, 95), f"Need Rust >= 1.95, got {v}"'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU PyTorch, torchvision, ONNX, and Pillow
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python3 -m pip install onnx pillow numpy
+      - name: Export static MobileNetV3-Small ONNX and PyTorch golden fixtures
+        run: python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
+      - name: Emit Rust from examples/mobilenet.zir via zir emit-rs and confirm determinism
+        run: |
+          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out integration/burn-parity/src/generated.rs
+          git diff --exit-code integration/burn-parity/src/generated.rs
+      - name: Check #![no_std] Burn 0.22 library compilation
+        run: cargo check --manifest-path integration/burn-parity/Cargo.toml --lib
+      - name: Run live Burn 0.22 MobileNetV3-Small parity and runtime @sanitize tests
+        run: cargo test --manifest-path integration/burn-parity/Cargo.toml --release -- --nocapture
