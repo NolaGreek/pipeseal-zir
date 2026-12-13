@@ -2,56 +2,44 @@
 
 [![CI](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/ci.yml)
 
-Zero-dependency Rust parser and static security verifier for a **capability-gated, taint-tracked SSA Intermediate Representation (`.zir`)**.
+Zero-dependency Rust parser, static capability/taint verifier, and deterministic Burn `0.22` code generator for a flat, straight-line SSA Intermediate Representation (`.zir`), built as an isolated sibling to [`pipeseal` v0.1.2](https://github.com/NolaGreek/pipeseal) and [`zir-agent` v0.1.0](https://github.com/NolaGreek/zir-agent).
 
-This is an isolated experimental sibling repository to [`pipeseal` v0.1.2](https://github.com/NolaGreek/pipeseal), leaving the tagged v0.1.2 release completely untouched while testing a flatter SSA front-end and default-deny capability/taint security model on the exact same MobileNetV3-Small vertical slice.
+## Architecture (v0.2.0)
 
-## Design Rules (v0 Front-End)
-
-* **Host-owned capability manifest (`--manifest host.toml`):** Capabilities cannot be minted inside AI-emitted IR. The host supplies a read-only TOML policy manifest, and the `.zir` program may only bind (`use`) pre-granted capability IDs.
-* **Linear capability budgets (`max_uses`):** Every effectful opcode (`@read`, `@infer`, `@emit`) consumes one unit from its capability's compile-time budget.
-* **Two-point taint lattice (`Clean < Tainted`):** External inputs start `Tainted`, pure transforms and `@infer` conservatively propagate taint, and sinks marked `require_taint = "Clean"` reject `Tainted` registers unless declassified through a host-approved `@sanitize` policy.
-* **Strict acyclic SSA + zero-skew contracts:** Write-once registers defined before use (guaranteed DAG termination) with compile-time shape, layout, color, and normalization domain verification.
-* **Zero external crates + `#![forbid(unsafe_code)]`:** Built entirely on Rust `std`.
+* **Zero-dependency front-end & codegen (`std` only, `#![forbid(unsafe_code)]`):** The root `pipeseal-zir` crate has zero external crates and runs in ~12 seconds on CI.
+* **Host-owned capability manifest (`--manifest host.toml`):** Default-deny. `.zir` programs cannot mint capabilities; they may only bind (`use`) pre-granted capabilities with linear `max_uses` budgets.
+* **Static type, layout, domain, and taint checking:** Enforces `U255 -> Unit -> Norm`, `HWC -> CHW -> NCHW`, ONNX input/output contracts, and `Tainted -> Clean` sanitization before `@emit`.
+* **Verify-before-emit Rust/Burn `0.22` codegen (`zir emit-rs`):** Lowers verified `.zir` programs to deterministic `#![no_std]` + `alloc` Rust targeting Burn `0.22` (`flex` + `simd` + `store`, `LoadStrategy::Bytes`) and enforces `@sanitize topk_bounds(k=K,classes=C)` as a real, non-panicking runtime guard (`rt::sanitize_topk_bounds`).
+* **Isolated Burn `0.22` parity harness (`integration/burn-parity/`):** Kept outside the root Cargo crate so root builds stay dependency-free, while a dedicated CI workflow (`Parity Burn 0.22`) compiles the emitted Rust against live `mobilenetv3_small.onnx` and checks 0-pixel Pillow bilinear parity, 5/5 Top-5 class ID match, and `<= 1e-4` score drift against PyTorch.
 
 ## Quick Start
 
 ```bash
-# Run all 13 parser, capability, taint, and domain verification tests
+# Run all 18 zero-dependency parser, verifier, and codegen tests
 cargo test
 
-# Verify the MobileNetV3-Small SSA IR against the host capability manifest
+# Verify the MobileNetV3-Small SSA IR against the host manifest
 cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
 
-# Inspect verified SSA register types, taint transitions, and capability budgets
+# Inspect verified types, domains, taint flow, and capability budgets
 cargo run --release -- inspect examples/mobilenet.zir --manifest examples/host.toml
+
+# Emit deterministic #![no_std] Rust/Burn 0.22 code (refuses to emit if verification fails)
+cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out integration/burn-parity/src/generated.rs
 ```
 
-## Example (`examples/mobilenet.zir`)
+### Running the Isolated Burn 0.22 Parity Harness
 
-```text
-use $in0: cap.input.rgb_u8
-use $m0:  cap.onnx.mobilenet_v3
-use $s0:  cap.sink.top5_clean
+```bash
+# 1. Export static-shape MobileNetV3-Small (opset 17) + PyTorch golden fixtures
+python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
 
-%0  = @read     $in0
-%1  = @resize   %0 224 224 pil12
-%2  = @scale_u8 %1
-%3  = @norm     %2 (0.485,0.456,0.406) (0.229,0.224,0.225)
-%4  = @perm     %3 HWC->CHW
-%5  = @unsq     %4 0
-%6  = @infer    $m0 %5
-%7  = @sq       %6 0
-%8  = @softmax  %7 0
-%9  = @topk     %8 5
-%10 = @sanitize %9 topk_bounds(k=5,classes=1000)
-      @emit     $s0 %10
+# 2. Check #![no_std] compilation and run end-to-end Burn 0.22 parity + @sanitize tests
+cargo check --manifest-path integration/burn-parity/Cargo.toml --lib
+cargo test --manifest-path integration/burn-parity/Cargo.toml --release -- --nocapture
 ```
 
-## Explicit v0 Scope Boundary (What This Does NOT Do)
+## Explicit v0.2.0 Scope Boundary
 
-* No network, HTTP, database, or filesystem opcodes.
-* No loops, branches, or functions (straight-line acyclic SSA only).
-* No embedded Wasm host runtime (`wasmtime` / `wasmi`).
-* No LLM-in-the-loop CLI or external API calls.
-* No backend codegen yet (front-end verification must pass cleanly first before deciding whether to wire to `pipeseal`'s `pipeline-core` backend).
+* **ML-only straight-line SSA:** No loops, branches, recursion, multi-model graphs, network/filesystem opcodes, or agent/tool opcodes (those live in [`zir-agent`](https://github.com/NolaGreek/zir-agent)).
+* **Core `#![no_std]` parity proof:** Proves `.zir -> #![no_std] Rust/Burn 0.22 -> MobileNetV3-Small parity` without duplicating PyO3, C ABI, or Wasm binding generators already proven in `pipeseal` v0.1.2.

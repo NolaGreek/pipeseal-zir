@@ -1,8 +1,8 @@
 [package]
 name = "pipeseal-zir"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Capability-gated, taint-tracked SSA IR verifier prototype (sibling to pipeseal)"
+description = "Zero-dependency Rust parser, static verifier, and Burn 0.22 code generator for a capability-gated, taint-tracked SSA IR (.zir)"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
