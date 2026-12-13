@@ -1,0 +1,763 @@
+use crate::ir::{Op, Program};
+use crate::manifest::{CapKind, CapSpec, HostManifest, RequireTaint};
+use crate::types::{Color, DType, Diagnostic, Dim, Domain, Layout, Taint, TensorType, ValueType};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub struct CapUsage {
+    pub cap_id: String,
+    pub manifest_name: String,
+    pub kind: CapKind,
+    pub used: usize,
+    pub max_uses: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegState {
+    pub ty: ValueType,
+    pub taint: Taint,
+    pub sanitized_by: Option<String>,
+    pub defined_line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedStep {
+    pub line: usize,
+    pub label: String,
+    pub ty: ValueType,
+    pub taint: Taint,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedProgram {
+    pub cap_usage: Vec<CapUsage>,
+    pub steps: Vec<CheckedStep>,
+}
+
+struct LiveCap {
+    manifest_name: String,
+    spec: CapSpec,
+    used: usize,
+}
+
+fn consume_cap<'a>(
+    caps: &'a mut BTreeMap<String, LiveCap>,
+    cap_id: &str,
+    expected: CapKind,
+    line: usize,
+) -> Result<&'a CapSpec, Diagnostic> {
+    let entry = caps.get_mut(cap_id).ok_or_else(|| {
+        Diagnostic::new(
+            "E_CAP_MISSING",
+            line,
+            format!("undeclared capability identifier '{}'", cap_id),
+        )
+        .with_help("bind a host-granted capability in the header via 'use $id: cap.name'")
+    })?;
+
+    if entry.spec.kind() != expected {
+        return Err(Diagnostic::new(
+            "E_CAP_KIND",
+            line,
+            format!(
+                "capability '{}' ({}) has kind '{}', expected '{}'",
+                cap_id,
+                entry.manifest_name,
+                entry.spec.kind().as_str(),
+                expected.as_str()
+            ),
+        ));
+    }
+
+    let max_uses = entry.spec.max_uses();
+    if entry.used >= max_uses {
+        return Err(Diagnostic::new(
+            "E_CAP_EXHAUSTED",
+            line,
+            format!(
+                "capability '{}' ({}) exceeded host budget (max_uses = {})",
+                cap_id, entry.manifest_name, max_uses
+            ),
+        ));
+    }
+
+    entry.used += 1;
+    Ok(&entry.spec)
+}
+
+fn get_reg<'a>(
+    regs: &'a BTreeMap<String, RegState>,
+    reg_id: &str,
+    line: usize,
+) -> Result<&'a RegState, Diagnostic> {
+    regs.get(reg_id).ok_or_else(|| {
+        Diagnostic::new(
+            "E_REG_UNDEF",
+            line,
+            format!("SSA register '{}' used before definition", reg_id),
+        )
+    })
+}
+
+fn expect_tensor<'a>(
+    reg_id: &str,
+    state: &'a RegState,
+    op_name: &str,
+    line: usize,
+) -> Result<&'a TensorType, Diagnostic> {
+    match &state.ty {
+        ValueType::Tensor(t) => Ok(t),
+        other => Err(Diagnostic::new(
+            "E_TYPE_MISMATCH",
+            line,
+            format!(
+                "{} expects a tensor input, but '{}' has type {}",
+                op_name, reg_id, other
+            ),
+        )),
+    }
+}
+
+pub fn check_program(
+    prog: &Program,
+    manifest: &HostManifest,
+) -> Result<CheckedProgram, Diagnostic> {
+    let mut caps: BTreeMap<String, LiveCap> = BTreeMap::new();
+    let mut cap_order: Vec<String> = Vec::new();
+
+    for u in &prog.uses {
+        if caps.contains_key(&u.cap_id) {
+            return Err(Diagnostic::new(
+                "E_CAP_DUP",
+                u.line,
+                format!("capability identifier '{}' is already bound", u.cap_id),
+            ));
+        }
+        let spec = manifest.caps.get(&u.manifest_name).ok_or_else(|| {
+            Diagnostic::new(
+                "E_CAP_DENIED",
+                u.line,
+                format!(
+                    "capability '{}' is not granted by the host manifest",
+                    u.manifest_name
+                ),
+            )
+            .with_help("only capabilities declared in the host policy manifest may be referenced")
+        })?;
+        caps.insert(
+            u.cap_id.clone(),
+            LiveCap {
+                manifest_name: u.manifest_name.clone(),
+                spec: spec.clone(),
+                used: 0,
+            },
+        );
+        cap_order.push(u.cap_id.clone());
+    }
+
+    let mut regs: BTreeMap<String, RegState> = BTreeMap::new();
+    let mut steps: Vec<CheckedStep> = Vec::new();
+    let mut emit_count: usize = 0;
+
+    for inst in &prog.instructions {
+        let line = inst.line;
+
+        if let Some(dst) = &inst.dst {
+            if let Some(prev) = regs.get(dst) {
+                return Err(Diagnostic::new(
+                    "E_SSA_REDEF",
+                    line,
+                    format!(
+                        "SSA register '{}' is already defined on line {}",
+                        dst, prev.defined_line
+                    ),
+                ));
+            }
+        }
+
+        match &inst.op {
+            Op::Read { cap_id } => {
+                let spec = consume_cap(&mut caps, cap_id, CapKind::Input, line)?;
+                let (out_ty, taint) = match spec {
+                    CapSpec::Input {
+                        out_ty, taint_out, ..
+                    } => (out_ty.clone(), *taint_out),
+                    _ => unreachable!(),
+                };
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @read {}", dst, cap_id),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Resize {
+                src,
+                height,
+                width,
+                profile,
+            } => {
+                if profile != "pil12" {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        format!("unsupported resize profile '{}'; expected 'pil12'", profile),
+                    ));
+                }
+                if *height == 0 || *width == 0 {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        "resize height and width must be greater than 0",
+                    ));
+                }
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@resize", line)?;
+                if t.dtype != DType::U8
+                    || t.shape.len() != 3
+                    || t.layout != Layout::Hwc
+                    || t.color != Color::Rgb
+                    || t.domain != Domain::U255
+                {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!(
+                            "@resize(pil12) requires u8[H,W,C]:HWC:RGB:U255, got {}",
+                            t
+                        ),
+                    ));
+                }
+                let out_ty = ValueType::Tensor(TensorType {
+                    dtype: DType::U8,
+                    shape: vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()],
+                    layout: Layout::Hwc,
+                    color: Color::Rgb,
+                    domain: Domain::U255,
+                });
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @resize {} {} {} {}", dst, src, height, width, profile),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::ScaleU8 { src } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@scale_u8", line)?;
+                if t.dtype != DType::U8 || t.domain != Domain::U255 {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!("@scale_u8 requires u8 tensor in U255 domain, got {}", t),
+                    ));
+                }
+                let mut next = t.clone();
+                next.dtype = DType::F32;
+                next.domain = Domain::Unit;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @scale_u8 {}", dst, src),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Norm { src, mean, std } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@norm", line)?;
+                if t.dtype != DType::F32 || t.domain != Domain::Unit {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!(
+                            "@norm requires f32 tensor in Unit domain, got {}",
+                            t
+                        ),
+                    )
+                    .with_help("insert @scale_u8 before @norm to scale u8[0..255] into f32 Unit"));
+                }
+                if mean.len() != std.len() || mean.is_empty() {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_BAD_STD",
+                        line,
+                        "@norm mean and std tuples must be non-empty and have equal length",
+                    ));
+                }
+                if std.iter().any(|&s| s <= 0.0 || !s.is_finite()) {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_BAD_STD",
+                        line,
+                        "@norm std values must be strictly greater than 0.0",
+                    ));
+                }
+                if let Some(ch_ax) = t.layout.channel_axis() {
+                    if let Some(Dim::Fixed(ch)) = t.shape.get(ch_ax) {
+                        if *ch != mean.len() {
+                            return Err(Diagnostic::new(
+                                "E_TYPE_MISMATCH",
+                                line,
+                                format!(
+                                    "@norm expected {} channel parameters to match shape {}, got {}",
+                                    ch,
+                                    t,
+                                    mean.len()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let mut next = t.clone();
+                next.domain = Domain::Norm {
+                    mean: mean.clone(),
+                    std: std.clone(),
+                };
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @norm {}", dst, src),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Perm { src, from, to } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@perm", line)?;
+                if t.layout != *from {
+                    return Err(Diagnostic::new(
+                        "E_LAYOUT_MISMATCH",
+                        line,
+                        format!(
+                            "@perm expected source layout {}, but '{}' has layout {}",
+                            from, src, t.layout
+                        ),
+                    ));
+                }
+                let new_shape = match (from, to) {
+                    (Layout::Hwc, Layout::Chw) if t.shape.len() == 3 => {
+                        vec![t.shape[2].clone(), t.shape[0].clone(), t.shape[1].clone()]
+                    }
+                    (Layout::Chw, Layout::Hwc) if t.shape.len() == 3 => {
+                        vec![t.shape[1].clone(), t.shape[2].clone(), t.shape[0].clone()]
+                    }
+                    (Layout::Nhwc, Layout::Nchw) if t.shape.len() == 4 => vec![
+                        t.shape[0].clone(),
+                        t.shape[3].clone(),
+                        t.shape[1].clone(),
+                        t.shape[2].clone(),
+                    ],
+                    (Layout::Nchw, Layout::Nhwc) if t.shape.len() == 4 => vec![
+                        t.shape[0].clone(),
+                        t.shape[2].clone(),
+                        t.shape[3].clone(),
+                        t.shape[1].clone(),
+                    ],
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_LAYOUT_MISMATCH",
+                            line,
+                            format!("unsupported layout permutation {}->{}", from, to),
+                        ))
+                    }
+                };
+                let mut next = t.clone();
+                next.shape = new_shape;
+                next.layout = *to;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @perm {} {}->{}", dst, src, from, to),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Unsq { src, axis } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@unsq", line)?;
+                if *axis > t.shape.len() {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        format!("@unsq axis {} out of bounds for rank {}", axis, t.shape.len()),
+                    ));
+                }
+                let new_layout = match (t.layout, *axis) {
+                    (Layout::Chw, 0) => Layout::Nchw,
+                    (Layout::Hwc, 0) => Layout::Nhwc,
+                    (Layout::C, 0) => Layout::Nc,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_LAYOUT_MISMATCH",
+                            line,
+                            format!("unsupported @unsq on layout {} at axis {}", t.layout, axis),
+                        ))
+                    }
+                };
+                let mut next = t.clone();
+                next.shape.insert(*axis, Dim::Fixed(1));
+                next.layout = new_layout;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @unsq {} {}", dst, src, axis),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Infer { cap_id, src } => {
+                let prev = get_reg(&regs, src, line)?.clone();
+                let spec = consume_cap(&mut caps, cap_id, CapKind::Onnx, line)?;
+                let (in_ty, out_ty, path) = match spec {
+                    CapSpec::Onnx {
+                        in_ty,
+                        out_ty,
+                        path,
+                        ..
+                    } => (in_ty.clone(), out_ty.clone(), path.clone()),
+                    _ => unreachable!(),
+                };
+                if prev.ty != in_ty {
+                    return Err(Diagnostic::new(
+                        "E_MODEL_CONTRACT",
+                        line,
+                        format!(
+                            "model contract mismatch on '{}' ({}): expected {}, got {}",
+                            cap_id, path, in_ty, prev.ty
+                        ),
+                    )
+                    .with_help("align layout, shape, and normalization domain (e.g. @perm HWC->CHW + @unsq 0) before @infer"));
+                }
+                // Conservative information-flow control: model output inherits input taint.
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @infer {} {}", dst, cap_id, src),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Sq { src, axis } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@sq", line)?;
+                if *axis >= t.shape.len() || t.shape[*axis] != Dim::Fixed(1) {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        format!("@sq axis {} is not a singleton dimension in {}", axis, t),
+                    ));
+                }
+                let new_layout = match (t.layout, *axis) {
+                    (Layout::Nc, 0) => Layout::C,
+                    (Layout::Nchw, 0) => Layout::Chw,
+                    (Layout::Nhwc, 0) => Layout::Hwc,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_LAYOUT_MISMATCH",
+                            line,
+                            format!("unsupported @sq on layout {} at axis {}", t.layout, axis),
+                        ))
+                    }
+                };
+                let mut next = t.clone();
+                next.shape.remove(*axis);
+                next.layout = new_layout;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @sq {} {}", dst, src, axis),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Softmax { src, axis } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@softmax", line)?;
+                if t.dtype != DType::F32
+                    || t.shape.len() != 1
+                    || *axis != 0
+                    || t.domain != Domain::Logits
+                {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!(
+                            "@softmax(axis=0) requires rank-1 f32 Logits tensor, got {}",
+                            t
+                        ),
+                    ));
+                }
+                let mut next = t.clone();
+                next.domain = Domain::Probs;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @softmax {} {}", dst, src, axis),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::TopK { src, k } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@topk", line)?;
+                if t.shape.len() != 1 || t.domain != Domain::Probs {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!("@topk requires rank-1 Probs tensor, got {}", t),
+                    ));
+                }
+                if *k == 0 {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        "@topk k must be greater than 0",
+                    ));
+                }
+                if let Dim::Fixed(n) = t.shape[0] {
+                    if *k > n {
+                        return Err(Diagnostic::new(
+                            "E_BAD_ARG",
+                            line,
+                            format!("@topk k={} exceeds vector length {}", k, n),
+                        ));
+                    }
+                }
+                let out_ty = ValueType::List {
+                    elem: "Prediction".to_string(),
+                    len: *k,
+                };
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @topk {} {}", dst, src, k),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Sanitize { src, policy_id } => {
+                let prev = get_reg(&regs, src, line)?.clone();
+                if !manifest.is_sanitizer_known(policy_id) {
+                    return Err(Diagnostic::new(
+                        "E_BAD_SANITIZER",
+                        line,
+                        format!(
+                            "sanitizer policy '{}' is not approved by the host manifest",
+                            policy_id
+                        ),
+                    )
+                    .with_help(
+                        "use only a sanitizer listed in the target sink's allowed_sanitizers policy",
+                    ));
+                }
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @sanitize {} {}", dst, src, policy_id),
+                    ty: prev.ty.clone(),
+                    taint: Taint::Clean,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: prev.ty,
+                        taint: Taint::Clean,
+                        sanitized_by: Some(policy_id.clone()),
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Emit { cap_id, src } => {
+                let prev = get_reg(&regs, src, line)?.clone();
+                let spec = consume_cap(&mut caps, cap_id, CapKind::Sink, line)?;
+                let (in_ty, require_taint, allowed_sanitizers) = match spec {
+                    CapSpec::Sink {
+                        in_ty,
+                        require_taint,
+                        allowed_sanitizers,
+                        ..
+                    } => (in_ty.clone(), *require_taint, allowed_sanitizers.clone()),
+                    _ => unreachable!(),
+                };
+                if prev.ty != in_ty {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!(
+                            "sink '{}' expects {}, got {} from '{}'",
+                            cap_id, in_ty, prev.ty, src
+                        ),
+                    ));
+                }
+                match require_taint {
+                    RequireTaint::Clean => {
+                        if prev.taint != Taint::Clean {
+                            return Err(Diagnostic::new(
+                                "E_TAINT_LEAK",
+                                line,
+                                format!(
+                                    "register '{}' is {}; sink '{}' requires Clean",
+                                    src, prev.taint, cap_id
+                                ),
+                            )
+                            .with_help(format!(
+                                "pass '{}' through an approved @sanitize opcode before @emit",
+                                src
+                            )));
+                        }
+                        if let Some(pol) = &prev.sanitized_by {
+                            if !allowed_sanitizers.iter().any(|p| p == pol) {
+                                return Err(Diagnostic::new(
+                                    "E_BAD_SANITIZER",
+                                    line,
+                                    format!(
+                                        "sink '{}' does not allow sanitizer policy '{}'",
+                                        cap_id, pol
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    RequireTaint::Any => {}
+                }
+                emit_count += 1;
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("@emit {} {}", cap_id, src),
+                    ty: prev.ty,
+                    taint: prev.taint,
+                });
+            }
+        }
+    }
+
+    if emit_count == 0 {
+        return Err(Diagnostic::new(
+            "E_NO_EMIT",
+            0,
+            "program never emits a value to any host sink capability",
+        ));
+    }
+
+    let cap_usage = cap_order
+        .into_iter()
+        .map(|cid| {
+            let live = caps.remove(&cid).unwrap();
+            CapUsage {
+                cap_id: cid,
+                manifest_name: live.manifest_name,
+                kind: live.spec.kind(),
+                used: live.used,
+                max_uses: live.spec.max_uses(),
+            }
+        })
+        .collect();
+
+    Ok(CheckedProgram { cap_usage, steps })
+}

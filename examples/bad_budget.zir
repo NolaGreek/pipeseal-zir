@@ -1,0 +1,18 @@
+# Unsafe IR attempting to call @infer twice when host manifest grants max_uses = 1
+use $in0: cap.input.rgb_u8
+use $m0:  cap.onnx.mobilenet_v3
+use $s0:  cap.sink.top5_clean
+
+%0  = @read     $in0
+%1  = @resize   %0 224 224 pil12
+%2  = @scale_u8 %1
+%3  = @norm     %2 (0.485,0.456,0.406) (0.229,0.224,0.225)
+%4  = @perm     %3 HWC->CHW
+%5  = @unsq     %4 0
+%6  = @infer    $m0 %5
+%6b = @infer    $m0 %5
+%7  = @sq       %6b 0
+%8  = @softmax  %7 0
+%9  = @topk     %8 5
+%10 = @sanitize %9 topk_bounds(k=5,classes=1000)
+      @emit     $s0 %10

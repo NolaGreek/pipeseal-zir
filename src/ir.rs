@@ -1,0 +1,407 @@
+use crate::types::{parse_f32_list, Diagnostic, Layout};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapUse {
+    pub cap_id: String,
+    pub manifest_name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    Read {
+        cap_id: String,
+    },
+    Resize {
+        src: String,
+        height: usize,
+        width: usize,
+        profile: String,
+    },
+    ScaleU8 {
+        src: String,
+    },
+    Norm {
+        src: String,
+        mean: Vec<f32>,
+        std: Vec<f32>,
+    },
+    Perm {
+        src: String,
+        from: Layout,
+        to: Layout,
+    },
+    Unsq {
+        src: String,
+        axis: usize,
+    },
+    Infer {
+        cap_id: String,
+        src: String,
+    },
+    Sq {
+        src: String,
+        axis: usize,
+    },
+    Softmax {
+        src: String,
+        axis: usize,
+    },
+    TopK {
+        src: String,
+        k: usize,
+    },
+    Sanitize {
+        src: String,
+        policy_id: String,
+    },
+    Emit {
+        cap_id: String,
+        src: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instruction {
+    pub dst: Option<String>,
+    pub op: Op,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub uses: Vec<CapUse>,
+    pub instructions: Vec<Instruction>,
+}
+
+fn strip_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(idx) => &line[..idx],
+        None => line,
+    }
+}
+
+fn valid_ident_tail(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_cap_id(s: &str, line: usize) -> Result<String, Diagnostic> {
+    match s.strip_prefix('$') {
+        Some(tail) if valid_ident_tail(tail) => Ok(s.to_string()),
+        _ => Err(Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            format!("invalid capability identifier '{}'; expected '$name'", s),
+        )),
+    }
+}
+
+fn validate_reg_id(s: &str, line: usize) -> Result<String, Diagnostic> {
+    match s.strip_prefix('%') {
+        Some(tail) if valid_ident_tail(tail) => Ok(s.to_string()),
+        _ => Err(Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            format!("invalid SSA register '{}'; expected '%id'", s),
+        )),
+    }
+}
+
+fn split_args(s: &str, line: usize) -> Result<Vec<String>, Diagnostic> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth: usize = 0;
+
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(Diagnostic::new(
+                        "E_SYNTAX",
+                        line,
+                        "unmatched ')' in instruction arguments",
+                    ));
+                }
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if depth != 0 {
+        return Err(Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            "unclosed '(' in instruction arguments",
+        ));
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn parse_tuple_f32(raw: &str, line: usize) -> Result<Vec<f32>, Diagnostic> {
+    let inner = raw
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "E_SYNTAX",
+                line,
+                format!("expected parenthesized float tuple, got '{}'", raw),
+            )
+        })?;
+    parse_f32_list(inner).map_err(|e| Diagnostic::new("E_SYNTAX", line, e))
+}
+
+fn expect_arity(op_name: &str, args: &[String], expected: usize, line: usize) -> Result<(), Diagnostic> {
+    if args.len() != expected {
+        return Err(Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            format!(
+                "{} expects {} argument(s), got {}",
+                op_name,
+                expected,
+                args.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_usize(raw: &str, label: &str, line: usize) -> Result<usize, Diagnostic> {
+    raw.parse::<usize>().map_err(|_| {
+        Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            format!("invalid {} integer '{}'", label, raw),
+        )
+    })
+}
+
+fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnostic> {
+    match op_name {
+        "@read" => {
+            expect_arity(op_name, args, 1, line)?;
+            Ok(Op::Read {
+                cap_id: validate_cap_id(&args[0], line)?,
+            })
+        }
+        "@resize" => {
+            expect_arity(op_name, args, 4, line)?;
+            Ok(Op::Resize {
+                src: validate_reg_id(&args[0], line)?,
+                height: parse_usize(&args[1], "height", line)?,
+                width: parse_usize(&args[2], "width", line)?,
+                profile: args[3].clone(),
+            })
+        }
+        "@scale_u8" => {
+            expect_arity(op_name, args, 1, line)?;
+            Ok(Op::ScaleU8 {
+                src: validate_reg_id(&args[0], line)?,
+            })
+        }
+        "@norm" => {
+            expect_arity(op_name, args, 3, line)?;
+            Ok(Op::Norm {
+                src: validate_reg_id(&args[0], line)?,
+                mean: parse_tuple_f32(&args[1], line)?,
+                std: parse_tuple_f32(&args[2], line)?,
+            })
+        }
+        "@perm" => {
+            expect_arity(op_name, args, 2, line)?;
+            let (from_s, to_s) = args[1].split_once("->").ok_or_else(|| {
+                Diagnostic::new(
+                    "E_SYNTAX",
+                    line,
+                    format!("expected layout transition 'FROM->TO', got '{}'", args[1]),
+                )
+            })?;
+            let from = Layout::parse(from_s.trim())
+                .map_err(|e| Diagnostic::new("E_SYNTAX", line, e))?;
+            let to =
+                Layout::parse(to_s.trim()).map_err(|e| Diagnostic::new("E_SYNTAX", line, e))?;
+            Ok(Op::Perm {
+                src: validate_reg_id(&args[0], line)?,
+                from,
+                to,
+            })
+        }
+        "@unsq" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Unsq {
+                src: validate_reg_id(&args[0], line)?,
+                axis: parse_usize(&args[1], "axis", line)?,
+            })
+        }
+        "@infer" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Infer {
+                cap_id: validate_cap_id(&args[0], line)?,
+                src: validate_reg_id(&args[1], line)?,
+            })
+        }
+        "@sq" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Sq {
+                src: validate_reg_id(&args[0], line)?,
+                axis: parse_usize(&args[1], "axis", line)?,
+            })
+        }
+        "@softmax" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Softmax {
+                src: validate_reg_id(&args[0], line)?,
+                axis: parse_usize(&args[1], "axis", line)?,
+            })
+        }
+        "@topk" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::TopK {
+                src: validate_reg_id(&args[0], line)?,
+                k: parse_usize(&args[1], "k", line)?,
+            })
+        }
+        "@sanitize" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Sanitize {
+                src: validate_reg_id(&args[0], line)?,
+                policy_id: args[1].clone(),
+            })
+        }
+        "@emit" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::Emit {
+                cap_id: validate_cap_id(&args[0], line)?,
+                src: validate_reg_id(&args[1], line)?,
+            })
+        }
+        other => Err(Diagnostic::new(
+            "E_UNKNOWN_OP",
+            line,
+            format!("unknown opcode '{}'", other),
+        )
+        .with_help(
+            "allowed v0 opcodes: @read, @resize, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @topk, @sanitize, @emit",
+        )),
+    }
+}
+
+pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
+    let mut uses = Vec::new();
+    let mut instructions = Vec::new();
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let clean = strip_comment(raw_line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = clean.strip_prefix("use ") {
+            if !instructions.is_empty() {
+                return Err(Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    "capability 'use' declarations must appear before instructions",
+                ));
+            }
+            let (lhs, rhs) = rest.split_once(':').ok_or_else(|| {
+                Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    "malformed capability binding; expected 'use $id: capability.name'",
+                )
+            })?;
+            let cap_id = validate_cap_id(lhs.trim(), line_no)?;
+            let manifest_name = rhs.trim();
+            if manifest_name.is_empty() || manifest_name.contains(char::is_whitespace) {
+                return Err(Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    format!("invalid capability name '{}'", manifest_name),
+                ));
+            }
+            uses.push(CapUse {
+                cap_id,
+                manifest_name: manifest_name.to_string(),
+                line: line_no,
+            });
+            continue;
+        }
+
+        if clean.starts_with('@') {
+            let parts = split_args(clean, line_no)?;
+            let op_name = &parts[0];
+            let op = parse_op(op_name, &parts[1..], line_no)?;
+            if !matches!(op, Op::Emit { .. }) {
+                return Err(Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    format!("opcode '{}' produces a value and must assign to a '%reg'", op_name),
+                ));
+            }
+            instructions.push(Instruction {
+                dst: None,
+                op,
+                line: line_no,
+            });
+            continue;
+        }
+
+        if clean.starts_with('%') {
+            let (lhs, rhs) = clean.split_once('=').ok_or_else(|| {
+                Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    "malformed SSA instruction; expected '%dst = @op args...'",
+                )
+            })?;
+            let dst = validate_reg_id(lhs.trim(), line_no)?;
+            let parts = split_args(rhs.trim(), line_no)?;
+            if parts.is_empty() || !parts[0].starts_with('@') {
+                return Err(Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    "expected '@opcode' on right-hand side of SSA assignment",
+                ));
+            }
+            let op = parse_op(&parts[0], &parts[1..], line_no)?;
+            if matches!(op, Op::Emit { .. }) {
+                return Err(Diagnostic::new(
+                    "E_SYNTAX",
+                    line_no,
+                    "@emit is a sink effect and cannot assign to a destination register",
+                ));
+            }
+            instructions.push(Instruction {
+                dst: Some(dst),
+                op,
+                line: line_no,
+            });
+            continue;
+        }
+
+        return Err(Diagnostic::new(
+            "E_SYNTAX",
+            line_no,
+            format!("unexpected statement '{}'", clean),
+        )
+        .with_help("expected 'use $cap: name', '%dst = @op ...', or '@emit $sink %src'"));
+    }
+
+    Ok(Program { uses, instructions })
+}

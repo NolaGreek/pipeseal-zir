@@ -1,0 +1,12 @@
+[package]
+name = "pipeseal-zir"
+version = "0.1.0"
+edition = "2021"
+description = "Capability-gated, taint-tracked SSA IR verifier prototype (sibling to pipeseal)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "zir"
+path = "src/main.rs"
+
+[dependencies]
