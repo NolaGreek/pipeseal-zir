@@ -17,16 +17,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency parser and security verifier tests (warnings denied)
+      - name: Run zero-dependency parser, verifier, and codegen tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
-      - name: Verify valid MobileNetV3 SSA IR against host manifest
+      - name: Verify valid MobileNetV3 IR
         run: cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
-      - name: Inspect verified register types, taint flow, and capability budgets
+      - name: Inspect verified SSA trace and capability budgets
         run: cargo run --release -- inspect examples/mobilenet.zir --manifest examples/host.toml
-      - name: Verify negative security rejections fail cleanly
+      - name: Verify deterministic Burn 0.22 Rust codegen matches checked-in generated.rs
+        run: |
+          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated.rs
+          diff -u integration/burn-parity/src/generated.rs /tmp/generated.rs
+      - name: Verify negative security cases fail cleanly on check and emit-rs
         run: |
           ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_taint_leak.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_budget.zir --manifest examples/host.toml
+          ! cargo run --release -- emit-rs examples/bad_forged_cap.zir --manifest examples/host.toml
+          ! cargo run --release -- emit-rs examples/bad_taint_leak.zir --manifest examples/host.toml
