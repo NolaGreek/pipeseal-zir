@@ -47,7 +47,7 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           python3 -m pip install onnx pillow numpy
-      - name: Export static MobileNetV3-Small ONNX and PyTorch golden fixtures
+      - name: Export static MobileNetV3-Small ONNX and Pillow golden fixtures
         run: python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
       - name: Emit Rust from examples/mobilenet.pipe and examples/mobilenet.zir and confirm byte-for-byte determinism
         run: |
@@ -55,7 +55,7 @@ jobs:
           git diff --exit-code integration/burn-parity/src/generated.rs
           cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated_zir.rs
           diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
-      - name: Check #![no_std] Burn 0.22 library compilation
+      - name: "Check #![no_std] Burn 0.22 library compilation"
         run: cargo check --manifest-path integration/burn-parity/Cargo.toml --lib
-      - name: Run live Burn 0.22 MobileNetV3-Small parity and runtime @sanitize tests
+      - name: Run live Burn 0.22 MobileNetV3-Small and v0.4.0 vision-op Pillow parity tests
         run: cargo test --manifest-path integration/burn-parity/Cargo.toml --release -- --nocapture
