@@ -32,6 +32,7 @@ jobs:
           cargo run --release -- check examples/vision_bgr_crop_pad.zir --manifest examples/vision_host.toml
           cargo run --release -- check examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
           cargo run --release -- check examples/vision_gray.pipe --manifest examples/vision_gray_host.toml
+          cargo run --release -- check examples/vision_chw_gray.zir --manifest examples/vision_gray_host.toml
       - name: Inspect verified SSA trace and capability budgets
         run: cargo run --release -- inspect examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
       - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence (MobileNetV3 and vision ops)
@@ -63,7 +64,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: "Emit 4-target workspaces (MobileNetV3 + BGR/Pad/Crop + Grayscale) and verify #![no_std] wasm32 SIMD + C ABI builds"
+      - name: "Emit 4-target workspaces (MobileNetV3 + BGR/Pad/Crop + Grayscale + CHW-u8) and verify #![no_std] wasm32 SIMD + C ABI builds"
         run: |
           cargo run --release -- emit-workspace examples/mobilenet.pipe --manifest examples/host.toml --out ./out_mobilenet
           (cd out_mobilenet/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
@@ -74,3 +75,6 @@ jobs:
           cargo run --release -- emit-workspace examples/vision_gray.pipe --manifest examples/vision_gray_host.toml --out ./out_gray
           (cd out_gray/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
           (cd out_gray && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/vision_chw_gray.zir --manifest examples/vision_gray_host.toml --out ./out_chw_gray --pipeline-name classify_chw_gray
+          (cd out_chw_gray/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_chw_gray && cargo check --release -p pipeline-c)
