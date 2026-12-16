@@ -9,7 +9,10 @@ import argparse
 import hashlib
 from pathlib import Path
 import numpy as np
+import PIL
 from PIL import Image, ImageOps
+
+assert int(PIL.__version__.split(".")[0]) < 13, f"Pillow12Bilinear requires Pillow < 13, found {PIL.__version__}"
 import torch
 import torchvision.models as models
 

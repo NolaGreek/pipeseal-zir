@@ -1,0 +1,18 @@
+# v0.4.1 CHW-u8 permute + CHW grayscale + 1-channel CHW normalize example
+use $in0: cap.input.rgb_u8
+use $m0:  cap.onnx.gray_net
+use $s0:  cap.sink.top3_clean
+
+%0  = @read      $in0
+%1  = @resize    %0 64 64 pil12
+%2  = @perm      %1 HWC->CHW
+%3  = @grayscale %2
+%4  = @scale_u8  %3
+%5  = @norm      %4 (0.5) (0.25)
+%6  = @unsq      %5 0
+%7  = @infer     $m0 %6
+%8  = @sq        %7 0
+%9  = @softmax   %8 0
+%10 = @topk      %9 3
+%11 = @sanitize  %10 topk_bounds(k=3,classes=10)
+      @emit      $s0 %11

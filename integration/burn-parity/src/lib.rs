@@ -196,13 +196,8 @@ mod tests {
         assert_eq!(rt::swap_channels_hwc_u8(&bgr_hwc, 17, 19).unwrap(), raw_rgb);
         assert_eq!(rt::grayscale_hwc_bgr_u8(&bgr_hwc, 17, 19).unwrap(), exp_gray);
 
-        let mut rgb_chw = vec![0u8; raw_rgb.len()];
-        let plane = 17 * 19;
-        for i in 0..plane {
-            rgb_chw[i] = raw_rgb[i * 3];
-            rgb_chw[plane + i] = raw_rgb[i * 3 + 1];
-            rgb_chw[2 * plane + i] = raw_rgb[i * 3 + 2];
-        }
+        let rgb_chw = rt::perm_hwc_to_chw_u8(&raw_rgb, 17, 19, 3).unwrap();
+        assert_eq!(rt::perm_chw_to_hwc_u8(&rgb_chw, 3, 17, 19).unwrap(), raw_rgb);
         let bgr_chw = rt::swap_channels_chw_u8(&rgb_chw, 17, 19).unwrap();
         assert_eq!(rt::swap_channels_chw_u8(&bgr_chw, 17, 19).unwrap(), rgb_chw);
         assert_eq!(rt::grayscale_chw_rgb_u8(&rgb_chw, 17, 19).unwrap(), exp_gray);

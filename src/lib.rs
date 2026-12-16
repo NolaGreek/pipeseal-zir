@@ -777,6 +777,7 @@ use $s0:  cap.sink.top3_clean
       @emit      $s0 %11
 "#;
         let rs_chw = emit_rust_source(chw_gray_zir, gray_manifest).unwrap();
+        assert!(rs_chw.contains("rt::perm_hwc_to_chw_u8(&r_1, 64, 64, 3)?"));
         assert!(rs_chw.contains("rt::grayscale_chw_rgb_u8(&r_2, 64, 64)?"));
         assert!(rs_chw.contains("rt::norm_chw_c1(&r_4, 64, 64, [0.5_f32], [0.25_f32])?"));
     }
@@ -894,5 +895,75 @@ use $s0:  cap.sink.top5_clean
         assert_eq!(checked_center_crop_offsets(10, 10, 11, 10), None);
         assert_eq!(checked_pad_dims(17, 19, 3, 3, 5, 2, 4), Some((25, 25, 1875)));
         assert_eq!(checked_pad_dims(0, 19, 3, 1, 1, 1, 1), None);
+    }
+
+    #[test]
+    fn codegen_dispatches_u8_perm_roundtrip_and_rejects_u8_unsq_cleanly() {
+        let u8_roundtrip = r#"
+use $in0: cap.input.rgb_u8
+use $m0:  cap.onnx.mobilenet_v3
+use $s0:  cap.sink.top5_clean
+
+%0  = @read     $in0
+%1  = @resize   %0 224 224 pil12
+%2  = @perm     %1 HWC->CHW
+%3  = @perm     %2 CHW->HWC
+%4  = @scale_u8 %3
+%5  = @norm     %4 (0.485,0.456,0.406) (0.229,0.224,0.225)
+%6  = @perm     %5 HWC->CHW
+%7  = @unsq     %6 0
+%8  = @infer    $m0 %7
+%9  = @sq       %8 0
+%10 = @softmax  %9 0
+%11 = @topk     %10 5
+%12 = @sanitize %11 topk_bounds(k=5,classes=1000)
+      @emit     $s0 %12
+"#;
+        let rs = emit_rust_source(u8_roundtrip, HOST_MANIFEST).unwrap();
+        assert!(rs.contains("rt::perm_hwc_to_chw_u8(&r_1, 224, 224, 3)?"));
+        assert!(rs.contains("rt::perm_chw_to_hwc_u8(&r_2, 3, 224, 224)?"));
+        assert!(rs.contains("rt::perm_hwc_to_chw(&r_5, 224, 224, 3)?"));
+
+        let u8_model_manifest = r#"
+[caps."cap.input.rgb_u8"]
+kind = "input"
+type = "u8[H,W,3]:HWC:RGB:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.u8_net"]
+kind = "onnx"
+path = "fixtures/u8_net.onnx"
+input = "u8[1,3,224,224]:NCHW:RGB:U255"
+output = "f32[1,1000]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.top5_clean"]
+kind = "sink"
+type = "List[Prediction,5]"
+require_taint = "Clean"
+allowed_sanitizers = ["topk_bounds(k=5,classes=1000)"]
+max_uses = 1
+"#;
+        let u8_unsq = r#"
+use $in0: cap.input.rgb_u8
+use $m0:  cap.onnx.u8_net
+use $s0:  cap.sink.top5_clean
+
+%0 = @read     $in0
+%1 = @resize   %0 224 224 pil12
+%2 = @perm     %1 HWC->CHW
+%3 = @unsq     %2 0
+%4 = @infer    $m0 %3
+%5 = @sq       %4 0
+%6 = @softmax  %5 0
+%7 = @topk     %6 5
+%8 = @sanitize %7 topk_bounds(k=5,classes=1000)
+     @emit     $s0 %8
+"#;
+        assert_eq!(
+            emit_rust_source(u8_unsq, u8_model_manifest).unwrap_err().code,
+            "E_CODEGEN_UNSUPPORTED"
+        );
     }
 }

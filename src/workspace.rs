@@ -38,7 +38,7 @@ members = ["core", "bindings/python", "bindings/wasm", "bindings/c"]
 fn emit_core_cargo() -> String {
     r#"[package]
 name = "pipeline-core"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [dependencies]
@@ -119,7 +119,7 @@ impl Model {{
 fn emit_core_lib(pipeline_name: &str, model_stem: Option<&str>) -> String {
     let session = format!("{}Session", to_pascal(pipeline_name));
     let models_decl = if model_stem.is_some() {
-        "pub mod models;\n"
+        "#[allow(warnings)]\npub mod models;\n"
     } else {
         ""
     };
@@ -153,7 +153,7 @@ pub fn {pipeline_name}(
 fn emit_python_cargo() -> String {
     r#"[package]
 name = "pipeline-python"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [lib]
@@ -219,7 +219,7 @@ mod pipeline {{
 fn emit_wasm_cargo() -> String {
     r#"[package]
 name = "pipeline-wasm"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [lib]
@@ -307,7 +307,7 @@ pub fn {pipeline_name}(
 fn emit_c_cargo() -> String {
     r#"[package]
 name = "pipeline-c"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [lib]

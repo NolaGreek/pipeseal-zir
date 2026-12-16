@@ -862,3 +862,67 @@ pub fn norm_chw_c1(
     }
     Ok(out)
 }
+
+#[allow(dead_code)]
+pub fn perm_hwc_to_chw_u8(
+    src: &[u8],
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = vec![0_u8; expected];
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x;
+            let in_base = p * channels;
+            for c in 0..channels {
+                out[c * plane + p] = src[in_base + c];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_chw_to_hwc_u8(
+    src: &[u8],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = vec![0_u8; expected];
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x;
+            let out_base = p * channels;
+            for c in 0..channels {
+                out[out_base + c] = src[c * plane + p];
+            }
+        }
+    }
+    Ok(out)
+}

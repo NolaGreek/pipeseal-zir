@@ -6,7 +6,7 @@
 
 Zero-dependency Rust **library (`pipeseal_zir`) and CLI (`zir`)** unifying high-level **`.pipe` lowering**, capability-gated taint-tracked **tensor SSA IR (`.zir`)**, basic **vision preprocessing ops**, deterministic **4-target Burn 0.22 + PyO3 0.30 + C ABI + `wasm-bindgen` SIMD code generation**, and **11 Kani `0.68.0` symbolic proofs** (`#![forbid(unsafe_code)]`).
 
-## Architecture (v0.4.0 — Unified Backend + Basic Vision Ops)
+## Architecture (v0.4.1 — Unified Backend + Basic Vision Ops)
 
 * **Single-Source-of-Truth `.pipe` -> `.zir` Lowering (`src/pipe.rs`, `src/ir.rs`, `src/types.rs`):**
   * Lowers `.pipe` pipelines directly into `ir::Program` bound against a mandatory host-owned `--manifest <host.toml>` (default-deny), enforcing `Color::{Rgb, Bgr, Gray, None}` channel invariants (`RGB`/`BGR` = 3ch, `Gray` = 1ch).
@@ -25,11 +25,11 @@ Zero-dependency Rust **library (`pipeseal_zir`) and CLI (`zir`)** unifying high-
 ## Quick Start
 
 ```bash
-# Run all 29 library unit tests + executable doctest (warnings denied)
+# Run all 30 library unit tests + executable doctest (warnings denied)
 RUSTFLAGS="-D warnings" cargo test
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-# Verify MobileNetV3 and v0.4.0 vision pipelines (.pipe and .zir)
+# Verify MobileNetV3 and v0.4.1 vision pipelines (.pipe and .zir)
 cargo run --release -- check examples/mobilenet.pipe --manifest examples/host.toml
 cargo run --release -- check examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
 cargo run --release -- check examples/vision_gray.pipe --manifest examples/vision_gray_host.toml
@@ -43,6 +43,6 @@ cargo run --release -- emit-workspace examples/vision_bgr_crop_pad.pipe --manife
 cargo kani --lib --output-format terse
 ```
 
-## Explicit v0.4.0 Scope Boundary
+## Explicit v0.4.1 Scope Boundary
 * `@swap_channels` is restricted to `U255` and `Unit` domains (`Norm` channel-swapping is out of scope); `@pad` is restricted to constant `u8` fills on `U255`.
 * Kani proofs verify pure zero-allocation kernel, bounds, grayscale, color-transition, sanitizer, taint, and domain invariants—not the full parser or Burn runtime.
