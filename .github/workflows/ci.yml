@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency library, .pipe lowering, workspace, and doctests (warnings denied)
+      - name: Run zero-dependency library, .pipe lowering, vision-op, workspace, and doctests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
@@ -25,13 +25,16 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps
-      - name: Verify valid MobileNetV3 .zir and .pipe inputs
+      - name: Verify valid MobileNetV3 and v0.4.0 vision .zir and .pipe inputs
         run: |
           cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
           cargo run --release -- check examples/mobilenet.pipe --manifest examples/host.toml
+          cargo run --release -- check examples/vision_bgr_crop_pad.zir --manifest examples/vision_host.toml
+          cargo run --release -- check examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
+          cargo run --release -- check examples/vision_gray.pipe --manifest examples/vision_gray_host.toml
       - name: Inspect verified SSA trace and capability budgets
-        run: cargo run --release -- inspect examples/mobilenet.pipe --manifest examples/host.toml
-      - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence
+        run: cargo run --release -- inspect examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
+      - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence (MobileNetV3 and vision ops)
         run: |
           cargo run --release -- lower examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/lowered.zir
           cargo run --release -- check /tmp/lowered.zir --manifest examples/host.toml
@@ -39,6 +42,9 @@ jobs:
           cargo run --release -- emit-rs examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/generated_pipe.rs
           diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
           diff -u /tmp/generated_zir.rs /tmp/generated_pipe.rs
+          cargo run --release -- emit-rs examples/vision_bgr_crop_pad.zir --manifest examples/vision_host.toml --out /tmp/vision_zir.rs
+          cargo run --release -- emit-rs examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml --out /tmp/vision_pipe.rs
+          diff -u /tmp/vision_zir.rs /tmp/vision_pipe.rs
       - name: Verify negative security and domain cases fail cleanly (.zir and .pipe)
         run: |
           ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
@@ -57,8 +63,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Emit 4-target workspace from examples/mobilenet.pipe and verify #![no_std] wasm32 SIMD + C ABI builds
+      - name: "Emit 4-target workspaces (MobileNetV3 + BGR/Pad/Crop + Grayscale) and verify #![no_std] wasm32 SIMD + C ABI builds"
         run: |
-          cargo run --release -- emit-workspace examples/mobilenet.pipe --manifest examples/host.toml --out ./out
-          (cd out/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
-          (cd out && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/mobilenet.pipe --manifest examples/host.toml --out ./out_mobilenet
+          (cd out_mobilenet/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_mobilenet && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml --out ./out_bgr
+          (cd out_bgr/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_bgr && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/vision_gray.pipe --manifest examples/vision_gray_host.toml --out ./out_gray
+          (cd out_gray/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_gray && cargo check --release -p pipeline-c)
