@@ -17,22 +17,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency parser, verifier, and codegen tests (warnings denied)
+      - name: Run zero-dependency library, .pipe lowering, workspace, and doctests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
-      - name: Verify valid MobileNetV3 IR
-        run: cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
-      - name: Inspect verified SSA trace and capability budgets
-        run: cargo run --release -- inspect examples/mobilenet.zir --manifest examples/host.toml
-      - name: Verify deterministic Burn 0.22 Rust codegen matches checked-in generated.rs
+      - name: Build zero-warning crate documentation (rustdoc warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+      - name: Verify valid MobileNetV3 .zir and .pipe inputs
         run: |
-          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated.rs
-          diff -u integration/burn-parity/src/generated.rs /tmp/generated.rs
-      - name: Verify negative security cases fail cleanly on check and emit-rs
+          cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
+          cargo run --release -- check examples/mobilenet.pipe --manifest examples/host.toml
+      - name: Inspect verified SSA trace and capability budgets
+        run: cargo run --release -- inspect examples/mobilenet.pipe --manifest examples/host.toml
+      - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence
+        run: |
+          cargo run --release -- lower examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/lowered.zir
+          cargo run --release -- check /tmp/lowered.zir --manifest examples/host.toml
+          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated_zir.rs
+          cargo run --release -- emit-rs examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/generated_pipe.rs
+          diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
+          diff -u /tmp/generated_zir.rs /tmp/generated_pipe.rs
+      - name: Verify negative security and domain cases fail cleanly (.zir and .pipe)
         run: |
           ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_taint_leak.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_budget.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/mobilenet_unsanitized.pipe --manifest examples/host.toml
+          ! cargo run --release -- check examples/mobilenet_broken_domain.pipe --manifest examples/host.toml
+          ! cargo run --release -- lower examples/mobilenet_unsanitized.pipe --manifest examples/host.toml
           ! cargo run --release -- emit-rs examples/bad_forged_cap.zir --manifest examples/host.toml
           ! cargo run --release -- emit-rs examples/bad_taint_leak.zir --manifest examples/host.toml
+
+  verify-workspace-targets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Emit 4-target workspace from examples/mobilenet.pipe and verify #![no_std] wasm32 SIMD + C ABI builds
+        run: |
+          cargo run --release -- emit-workspace examples/mobilenet.pipe --manifest examples/host.toml --out ./out
+          (cd out/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out && cargo check --release -p pipeline-c)
