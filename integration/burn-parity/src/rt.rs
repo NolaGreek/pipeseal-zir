@@ -422,3 +422,443 @@ pub fn sanitize_topk_bounds(
     }
     Ok(preds)
 }
+
+#[allow(dead_code)]
+#[inline]
+pub fn checked_add_dim(dim: usize, delta: usize) -> Result<usize, PipelineError> {
+    dim.checked_add(delta).ok_or(PipelineError::InvalidDimensions)
+}
+
+#[allow(dead_code)]
+pub fn read_image_u8(
+    bytes: &[u8],
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = height
+        .checked_mul(width)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if bytes.len() != expected {
+        return Err(PipelineError::InputLength {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Bit-exact `#![no_std]` 1-channel Grayscale port of Pillow's 2-pass separable BILINEAR resampler.
+#[allow(dead_code)]
+pub fn resize_pil12_gray(
+    gray: &[u8],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = in_h
+        .checked_mul(in_w)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if gray.len() != expected {
+        return Err(PipelineError::InputLength {
+            expected,
+            actual: gray.len(),
+        });
+    }
+    if in_h == out_h && in_w == out_w {
+        return Ok(gray.to_vec());
+    }
+
+    let init = 1_i64 << (PRECISION_BITS - 1);
+
+    let temp: Vec<u8> = if in_w == out_w {
+        gray.to_vec()
+    } else {
+        let (h_bounds, h_kk) = precompute_coeffs(in_w, out_w);
+        let temp_len = in_h
+            .checked_mul(out_w)
+            .ok_or(PipelineError::InvalidDimensions)?;
+        let mut buf = vec![0_u8; temp_len];
+        for y in 0..in_h {
+            let row_in = y * in_w;
+            let row_out = y * out_w;
+            for x in 0..out_w {
+                let (xmin, count) = h_bounds[x];
+                let coeffs = &h_kk[x];
+                let mut ss = init;
+                for i in 0..count {
+                    ss += (gray[row_in + xmin + i] as i64) * (coeffs[i] as i64);
+                }
+                buf[row_out + x] = clip8(ss);
+            }
+        }
+        buf
+    };
+
+    if in_h == out_h {
+        return Ok(temp);
+    }
+
+    let (v_bounds, v_kk) = precompute_coeffs(in_h, out_h);
+    let out_len = out_h
+        .checked_mul(out_w)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = vec![0_u8; out_len];
+    for y in 0..out_h {
+        let (ymin, count) = v_bounds[y];
+        let coeffs = &v_kk[y];
+        let row_out = y * out_w;
+        for x in 0..out_w {
+            let mut ss = init;
+            for i in 0..count {
+                ss += (temp[(ymin + i) * out_w + x] as i64) * (coeffs[i] as i64);
+            }
+            out[row_out + x] = clip8(ss);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn center_crop_hwc_u8(
+    src: &[u8],
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if in_h == 0
+        || in_w == 0
+        || channels == 0
+        || out_h == 0
+        || out_w == 0
+        || out_h > in_h
+        || out_w > in_w
+    {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let top = (in_h - out_h) / 2;
+    let left = (in_w - out_w) / 2;
+    let row_bytes = out_w
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_len = out_h
+        .checked_mul(row_bytes)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_len);
+    for y in 0..out_h {
+        let start = ((top + y) * in_w + left) * channels;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn center_crop_hwc_f32(
+    src: &[f32],
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if in_h == 0
+        || in_w == 0
+        || channels == 0
+        || out_h == 0
+        || out_w == 0
+        || out_h > in_h
+        || out_w > in_w
+    {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let top = (in_h - out_h) / 2;
+    let left = (in_w - out_w) / 2;
+    let row_elems = out_w
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_len = out_h
+        .checked_mul(row_elems)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_len);
+    for y in 0..out_h {
+        let start = ((top + y) * in_w + left) * channels;
+        out.extend_from_slice(&src[start..start + row_elems]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn pad_hwc_u8(
+    src: &[u8],
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+    value: u8,
+) -> Result<Vec<u8>, PipelineError> {
+    if in_h == 0 || in_w == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_h = in_h
+        .checked_add(top)
+        .and_then(|v| v.checked_add(bottom))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_w = in_w
+        .checked_add(left)
+        .and_then(|v| v.checked_add(right))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_len = out_h
+        .checked_mul(out_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if top == 0 && bottom == 0 && left == 0 && right == 0 {
+        return Ok(src.to_vec());
+    }
+    let mut out = vec![value; out_len];
+    let in_row = in_w * channels;
+    for y in 0..in_h {
+        let src_start = y * in_row;
+        let dst_start = ((y + top) * out_w + left) * channels;
+        out[dst_start..dst_start + in_row].copy_from_slice(&src[src_start..src_start + in_row]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+#[inline]
+fn bt601_rgb_to_l(r: u8, g: u8, b: u8) -> u8 {
+    (((r as u32) * 19595 + (g as u32) * 38470 + (b as u32) * 7471 + 32768) >> 16) as u8
+}
+
+#[allow(dead_code)]
+pub fn grayscale_hwc_rgb_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(plane);
+    for px in src.chunks_exact(3) {
+        out.push(bt601_rgb_to_l(px[0], px[1], px[2]));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_hwc_bgr_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(plane);
+    for px in src.chunks_exact(3) {
+        out.push(bt601_rgb_to_l(px[2], px[1], px[0]));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_chw_rgb_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(plane);
+    for i in 0..plane {
+        out.push(bt601_rgb_to_l(src[i], src[plane + i], src[2 * plane + i]));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_chw_bgr_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(plane);
+    for i in 0..plane {
+        out.push(bt601_rgb_to_l(src[2 * plane + i], src[plane + i], src[i]));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_hwc_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let expected = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for px in src.chunks_exact(3) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_hwc_f32(src: &[f32], height: usize, width: usize) -> Result<Vec<f32>, PipelineError> {
+    let expected = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for px in src.chunks_exact(3) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_chw_u8(src: &[u8], height: usize, width: usize) -> Result<Vec<u8>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    out.extend_from_slice(&src[2 * plane..3 * plane]);
+    out.extend_from_slice(&src[plane..2 * plane]);
+    out.extend_from_slice(&src[..plane]);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_chw_f32(src: &[f32], height: usize, width: usize) -> Result<Vec<f32>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    out.extend_from_slice(&src[2 * plane..3 * plane]);
+    out.extend_from_slice(&src[plane..2 * plane]);
+    out.extend_from_slice(&src[..plane]);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn norm_hwc_c1(src: &[f32], mean: [f32; 1], std: [f32; 1]) -> Result<Vec<f32>, PipelineError> {
+    let mut out = Vec::with_capacity(src.len());
+    for &v in src {
+        out.push((v - mean[0]) / std[0]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn norm_chw_c1(
+    src: &[f32],
+    height: usize,
+    width: usize,
+    mean: [f32; 1],
+    std: [f32; 1],
+) -> Result<Vec<f32>, PipelineError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != plane {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(plane);
+    for &v in src {
+        out.push((v - mean[0]) / std[0]);
+    }
+    Ok(out)
+}

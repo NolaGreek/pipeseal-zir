@@ -81,13 +81,37 @@ impl fmt::Display for Layout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
     Rgb,
+    Bgr,
+    Gray,
     None,
+}
+
+impl Color {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "RGB" => Ok(Color::Rgb),
+            "BGR" => Ok(Color::Bgr),
+            "Gray" => Ok(Color::Gray),
+            "None" => Ok(Color::None),
+            _ => Err(format!("unsupported color space '{}'", s)),
+        }
+    }
+
+    pub fn expected_channels(&self) -> Option<usize> {
+        match self {
+            Color::Rgb | Color::Bgr => Some(3),
+            Color::Gray => Some(1),
+            Color::None => None,
+        }
+    }
 }
 
 impl fmt::Display for Color {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Color::Rgb => write!(f, "RGB"),
+            Color::Bgr => write!(f, "BGR"),
+            Color::Gray => write!(f, "Gray"),
             Color::None => write!(f, "None"),
         }
     }
@@ -131,21 +155,21 @@ impl fmt::Display for TensorType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dims: Vec<String> = self.shape.iter().map(|d| d.to_string()).collect();
         match self.color {
-            Color::Rgb => write!(
-                f,
-                "{}[{}]:{}:{}:{}",
-                self.dtype,
-                dims.join(","),
-                self.layout,
-                self.color,
-                self.domain
-            ),
             Color::None => write!(
                 f,
                 "{}[{}]:{}:{}",
                 self.dtype,
                 dims.join(","),
                 self.layout,
+                self.domain
+            ),
+            _ => write!(
+                f,
+                "{}[{}]:{}:{}:{}",
+                self.dtype,
+                dims.join(","),
+                self.layout,
+                self.color,
                 self.domain
             ),
         }
@@ -294,9 +318,8 @@ pub fn parse_value_type(raw: &str) -> Result<ValueType, String> {
 
     let layout = Layout::parse(layout_str)?;
     let color = match color_str {
-        None | Some("None") => Color::None,
-        Some("RGB") => Color::Rgb,
-        Some(other) => return Err(format!("unsupported color space '{}'", other)),
+        None => Color::None,
+        Some(s) => Color::parse(s)?,
     };
 
     let domain = match domain_str {
@@ -323,6 +346,17 @@ pub fn parse_value_type(raw: &str) -> Result<ValueType, String> {
             }
         }
     };
+
+    if let (Some(exp_c), Some(ch_ax)) = (color.expected_channels(), layout.channel_axis()) {
+        if let Some(Dim::Fixed(actual_c)) = shape.get(ch_ax) {
+            if *actual_c != exp_c {
+                return Err(format!(
+                    "color {} requires {} channel(s) on axis {}, found {}",
+                    color, exp_c, ch_ax, actual_c
+                ));
+            }
+        }
+    }
 
     Ok(ValueType::Tensor(TensorType {
         dtype,

@@ -1,0 +1,24 @@
+# v0.4.0 1-channel grayscale + resize + 1-channel normalize pipeline
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model gray_net = onnx("fixtures/gray_net.onnx"):
+    input:  Tensor[f32, [1, 1, 64, 64], layout=NCHW, color=Gray, domain=Normalized((0.5), (0.25))]
+    output: Tensor[f32, [1, 10], layout=NC, domain=Logits]
+
+pipeline classify_gray(
+    img: Image[u8, [H, W, 3], layout=HWC, color=RGB, domain=Range(0, 255)]
+) -> List[Prediction, 3]:
+    g = grayscale(img)
+    r = resize(g, height=64, width=64, profile=Pillow12Bilinear)
+    u = scale_unit(r)
+    n = normalize(u, mean=(0.5), std=(0.25))
+    chw = permute(n, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = gray_net(batch)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    top3 = topk(probs, k=3, into=Prediction)
+    clean = sanitize(top3, policy="topk_bounds(k=3,classes=10)")
+    return clean

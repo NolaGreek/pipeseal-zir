@@ -90,8 +90,10 @@ pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState
 pub use codegen::{emit_rust, parse_topk_bounds_policy};
 pub use ir::{format_ir_program, parse_ir, CapUse, Instruction, Op, Program};
 pub use kernels::{
-    checked_chw_index, checked_class_id_u32, checked_hwc_index, checked_image_byte_len, clip8,
-    sink_allows_taint, transition_norm, transition_scale_u8, transition_softmax,
+    bgr_to_gray_bt601_u8, checked_add_dim, checked_center_crop_offsets, checked_chw_index,
+    checked_class_id_u32, checked_hwc_index, checked_image_byte_len, checked_pad_dims, clip8,
+    color_expected_channels, rgb_to_gray_bt601_u8, sink_allows_taint, transition_grayscale,
+    transition_norm, transition_scale_u8, transition_softmax, transition_swap_channels,
     transition_topk_allows, validate_topk_bounds_slice, validate_topk_policy_params, DomainTag,
     PRECISION_BITS,
 };
@@ -605,5 +607,292 @@ use $s0:  cap.sink.top5_clean
         assert!(validate_topk_bounds_slice(&[1, 10], &[0.8, 0.2], 2, 10).is_err());
         assert!(validate_topk_bounds_slice(&[1, 2], &[0.2, 0.8], 2, 10).is_err());
         assert!(validate_topk_bounds_slice(&[1, 2], &[f32::NAN, 0.2], 2, 10).is_err());
+    }
+
+    const VISION_MANIFEST: &str = r#"
+[caps."cap.input.bgr_u8"]
+kind = "input"
+type = "u8[H,W,3]:HWC:BGR:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.mobilenet_v3"]
+kind = "onnx"
+path = "fixtures/mobilenetv3_small.onnx"
+input = "f32[1,3,224,224]:NCHW:RGB:Norm(0.485,0.456,0.406|0.229,0.224,0.225)"
+output = "f32[1,1000]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.top5_clean"]
+kind = "sink"
+type = "List[Prediction,5]"
+require_taint = "Clean"
+allowed_sanitizers = ["topk_bounds(k=5,classes=1000)"]
+max_uses = 1
+"#;
+
+    const VISION_BGR_PIPE: &str = r#"
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model mobilenet_v3 = onnx("fixtures/mobilenetv3_small.onnx"):
+    input:  Tensor[f32, [1, 3, 224, 224], layout=NCHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 1000], layout=NC, domain=Logits]
+
+pipeline classify_bgr(
+    img: Image[u8, [H, W, 3], layout=HWC, color=BGR, domain=Range(0, 255)]
+) -> List[Prediction, 5]:
+    rgb = swap_channels(img, BGR -> RGB)
+    padded = pad(rgb, top=4, bottom=4, left=8, right=8, value=0)
+    resized = resize(padded, height=256, width=256, profile=Pillow12Bilinear)
+    cropped = center_crop(resized, height=224, width=224)
+    unit = scale_unit(cropped)
+    norm = normalize(unit, mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225))
+    chw = permute(norm, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = mobilenet_v3(batch)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    top5 = topk(probs, k=5, into=Prediction)
+    clean = sanitize(top5, policy="topk_bounds(k=5,classes=1000)")
+    return clean
+"#;
+
+    const VISION_BGR_ZIR: &str = r#"
+use $in0: cap.input.bgr_u8
+use $m0:  cap.onnx.mobilenet_v3
+use $s0:  cap.sink.top5_clean
+
+%0  = @read          $in0
+%1  = @swap_channels %0 BGR->RGB
+%2  = @pad           %1 4 4 8 8 0
+%3  = @resize        %2 256 256 pil12
+%4  = @center_crop   %3 224 224
+%5  = @scale_u8      %4
+%6  = @norm          %5 (0.485,0.456,0.406) (0.229,0.224,0.225)
+%7  = @perm          %6 HWC->CHW
+%8  = @unsq          %7 0
+%9  = @infer         $m0 %8
+%10 = @sq            %9 0
+%11 = @softmax       %10 0
+%12 = @topk          %11 5
+%13 = @sanitize      %12 topk_bounds(k=5,classes=1000)
+      @emit          $s0 %13
+"#;
+
+    #[test]
+    fn vision_bgr_pad_crop_pipe_matches_zir_byte_for_byte_and_tracks_symbolic_pad_dims() {
+        let lowered = lower_pipe_source(VISION_BGR_PIPE, VISION_MANIFEST).unwrap();
+        let rs_pipe = emit_rust_for_input(VISION_BGR_PIPE, VISION_MANIFEST, true).unwrap();
+        let rs_zir = emit_rust_source(VISION_BGR_ZIR, VISION_MANIFEST).unwrap();
+        let rs_lowered = emit_rust_source(&lowered, VISION_MANIFEST).unwrap();
+
+        assert_eq!(rs_pipe, rs_zir);
+        assert_eq!(rs_lowered, rs_zir);
+        assert!(rs_pipe.contains("rt::read_image_u8(rgb_u8, height, width, 3)?"));
+        assert!(rs_pipe.contains("rt::swap_channels_hwc_u8(&r_0, height, width)?"));
+        assert!(rs_pipe.contains("rt::pad_hwc_u8(&r_1, height, width, 3, 4, 4, 8, 8, 0)?"));
+        // Symbolic height/width after pad(top=4, bottom=4, left=8, right=8) tracked via checked_add_dim!
+        assert!(rs_pipe.contains(
+            "rt::resize_pil12_rgb(&r_2, rt::checked_add_dim(height, 8)?, rt::checked_add_dim(width, 16)?, 256, 256)?"
+        ));
+        assert!(rs_pipe.contains("rt::center_crop_hwc_u8(&r_3, 256, 256, 3, 224, 224)?"));
+        assert!(!rs_pipe.contains(".clone()"));
+    }
+
+    #[test]
+    fn grayscale_pipeline_supports_hwc_and_chw_and_1ch_norm() {
+        let gray_manifest = r#"
+[caps."cap.input.rgb_u8"]
+kind = "input"
+type = "u8[H,W,3]:HWC:RGB:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.gray_net"]
+kind = "onnx"
+path = "fixtures/gray_net.onnx"
+input = "f32[1,1,64,64]:NCHW:Gray:Norm(0.5|0.25)"
+output = "f32[1,10]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.top3_clean"]
+kind = "sink"
+type = "List[Prediction,3]"
+require_taint = "Clean"
+allowed_sanitizers = ["topk_bounds(k=3,classes=10)"]
+max_uses = 1
+"#;
+        let gray_pipe = r#"
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model gray_net = onnx("fixtures/gray_net.onnx"):
+    input:  Tensor[f32, [1, 1, 64, 64], layout=NCHW, color=Gray, domain=Normalized((0.5), (0.25))]
+    output: Tensor[f32, [1, 10], layout=NC, domain=Logits]
+
+pipeline classify_gray(
+    img: Image[u8, [H, W, 3], layout=HWC, color=RGB, domain=Range(0, 255)]
+) -> List[Prediction, 3]:
+    g = grayscale(img)
+    r = resize(g, height=64, width=64, profile=Pillow12Bilinear)
+    u = scale_unit(r)
+    n = normalize(u, mean=(0.5), std=(0.25))
+    chw = permute(n, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = gray_net(batch)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    top3 = topk(probs, k=3, into=Prediction)
+    clean = sanitize(top3, policy="topk_bounds(k=3,classes=10)")
+    return clean
+"#;
+        let rs = emit_rust_for_input(gray_pipe, gray_manifest, true).unwrap();
+        assert!(rs.contains("rt::grayscale_hwc_rgb_u8(&r_0, height, width)?"));
+        assert!(rs.contains("rt::resize_pil12_gray(&r_1, height, width, 64, 64)?"));
+        assert!(rs.contains("rt::norm_hwc_c1(&r_3, [0.5_f32], [0.25_f32])?"));
+        assert!(rs.contains("rt::perm_hwc_to_chw(&r_4, 64, 64, 1)?"));
+        assert!(rs.contains("TensorData::new(r_5, [1, 1, 64, 64])"));
+
+        // CHW grayscale path (after permute u8 HWC->CHW)
+        let chw_gray_zir = r#"
+use $in0: cap.input.rgb_u8
+use $m0:  cap.onnx.gray_net
+use $s0:  cap.sink.top3_clean
+
+%0  = @read      $in0
+%1  = @resize    %0 64 64 pil12
+%2  = @perm      %1 HWC->CHW
+%3  = @grayscale %2
+%4  = @scale_u8  %3
+%5  = @norm      %4 (0.5) (0.25)
+%6  = @unsq      %5 0
+%7  = @infer     $m0 %6
+%8  = @sq        %7 0
+%9  = @softmax   %8 0
+%10 = @topk      %9 3
+%11 = @sanitize  %10 topk_bounds(k=3,classes=10)
+      @emit      $s0 %11
+"#;
+        let rs_chw = emit_rust_source(chw_gray_zir, gray_manifest).unwrap();
+        assert!(rs_chw.contains("rt::grayscale_chw_rgb_u8(&r_2, 64, 64)?"));
+        assert!(rs_chw.contains("rt::norm_chw_c1(&r_4, 64, 64, [0.5_f32], [0.25_f32])?"));
+    }
+
+    #[test]
+    fn vision_ops_preserve_taint_and_reject_invalid_colors_domains_and_crop_bounds() {
+        // 1. All 4 vision ops preserve Tainted (cannot bypass Clean sink without @sanitize)
+        let unsanitized = VISION_BGR_ZIR
+            .replace("%13 = @sanitize      %12 topk_bounds(k=5,classes=1000)\n", "")
+            .replace("@emit          $s0 %13", "@emit          $s0 %12");
+        assert_eq!(
+            verify_source(&unsanitized, VISION_MANIFEST).unwrap_err().code,
+            "E_TAINT_LEAK"
+        );
+
+        // 2. center_crop rejects static out-of-bounds crop (300 > 256) and zero dims
+        let bad_crop = VISION_BGR_ZIR.replace("@center_crop   %3 224 224", "@center_crop   %3 300 224");
+        assert_eq!(
+            verify_source(&bad_crop, VISION_MANIFEST).unwrap_err().code,
+            "E_BAD_ARG"
+        );
+        let zero_crop = VISION_BGR_ZIR.replace("@center_crop   %3 224 224", "@center_crop   %3 0 224");
+        assert_eq!(
+            verify_source(&zero_crop, VISION_MANIFEST).unwrap_err().code,
+            "E_BAD_ARG"
+        );
+
+        // 3. pad rejects non-U255 domain (even with all-zero offsets!)
+        let bad_pad_unit = VISION_BGR_ZIR.replace(
+            "%5  = @scale_u8      %4",
+            "%5  = @scale_u8      %4\n%5p = @pad           %5 0 0 0 0 0",
+        );
+        assert_eq!(
+            verify_source(&bad_pad_unit, VISION_MANIFEST).unwrap_err().code,
+            "E_DOMAIN_MISMATCH"
+        );
+
+        // 4. pad with all-zero offsets on U255 is a valid no-op and preserves exact dim expression
+        let zero_pad_ok = VISION_BGR_ZIR.replace("@pad           %1 4 4 8 8 0", "@pad           %1 0 0 0 0 0");
+        let rs_zero_pad = emit_rust_source(&zero_pad_ok, VISION_MANIFEST).unwrap();
+        assert!(rs_zero_pad.contains("rt::resize_pil12_rgb(&r_2, height, width, 256, 256)?"));
+
+        // 5. swap_channels rejects same-color no-op, Gray, and Norm domain
+        let bad_noop_swap = VISION_BGR_ZIR.replace("BGR->RGB", "BGR->BGR");
+        assert_eq!(
+            verify_source(&bad_noop_swap, VISION_MANIFEST).unwrap_err().code,
+            "E_COLOR_MISMATCH"
+        );
+        let bad_norm_swap = VISION_BGR_ZIR.replace(
+            "%7  = @perm          %6 HWC->CHW",
+            "%6s = @swap_channels %6 RGB->BGR\n%7  = @perm          %6s HWC->CHW",
+        );
+        assert_eq!(
+            verify_source(&bad_norm_swap, VISION_MANIFEST).unwrap_err().code,
+            "E_DOMAIN_MISMATCH"
+        );
+
+        // 6. swap_channels works on CHW f32:Unit tensors
+        let chw_unit_swap = r#"
+use $in0: cap.input.bgr_u8
+use $m0:  cap.onnx.mobilenet_v3
+use $s0:  cap.sink.top5_clean
+
+%0  = @read          $in0
+%1  = @resize        %0 224 224 pil12
+%2  = @scale_u8      %1
+%3  = @perm          %2 HWC->CHW
+%4  = @swap_channels %3 BGR->RGB
+%5  = @norm          %4 (0.485,0.456,0.406) (0.229,0.224,0.225)
+%6  = @unsq          %5 0
+%7  = @infer         $m0 %6
+%8  = @sq            %7 0
+%9  = @softmax       %8 0
+%10 = @topk          %9 5
+%11 = @sanitize      %10 topk_bounds(k=5,classes=1000)
+      @emit          $s0 %11
+"#;
+        let rs_chw_swap = emit_rust_source(chw_unit_swap, VISION_MANIFEST).unwrap();
+        assert!(rs_chw_swap.contains("rt::swap_channels_chw_f32(&r_3, 224, 224)?"));
+
+        // 7. Grayscale rejects already-Gray input
+        let double_gray = r#"
+use $in0: cap.input.bgr_u8
+use $m0:  cap.onnx.mobilenet_v3
+use $s0:  cap.sink.top5_clean
+
+%0 = @read      $in0
+%1 = @grayscale %0
+%2 = @grayscale %1
+     @emit      $s0 %2
+"#;
+        assert_eq!(
+            verify_source(double_gray, VISION_MANIFEST).unwrap_err().code,
+            "E_COLOR_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn vision_kernel_helpers_match_bt601_and_bounds_invariants() {
+        use crate::kernels::{
+            bgr_to_gray_bt601_u8, checked_center_crop_offsets, checked_pad_dims,
+            rgb_to_gray_bt601_u8,
+        };
+
+        // Exact Pillow halfway ties & neutral-gray identity
+        assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
+        assert_eq!(bgr_to_gray_bt601_u8(184, 52, 0), 52);
+        assert_eq!(rgb_to_gray_bt601_u8(127, 127, 127), 127);
+        assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
+        assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
+        assert_eq!(rgb_to_gray_bt601_u8(0, 0, 255), 29);
+
+        // Integer-floor center crop offsets
+        assert_eq!(checked_center_crop_offsets(17, 19, 10, 11), Some((3, 4)));
+        assert_eq!(checked_center_crop_offsets(10, 10, 11, 10), None);
+        assert_eq!(checked_pad_dims(17, 19, 3, 3, 5, 2, 4), Some((25, 25, 1875)));
+        assert_eq!(checked_pad_dims(0, 19, 3, 1, 1, 1, 1), None);
     }
 }

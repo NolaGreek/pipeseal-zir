@@ -1,0 +1,30 @@
+# v0.4.0 vision pipeline exercising swap_channels, pad, resize, and center_crop
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model mobilenet_v3 = onnx("fixtures/mobilenetv3_small.onnx"):
+    input:  Tensor[f32, [1, 3, 224, 224], layout=NCHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 1000], layout=NC, domain=Logits]
+
+pipeline classify_bgr(
+    img: Image[u8, [H, W, 3], layout=HWC, color=BGR, domain=Range(0, 255)]
+) -> List[Prediction, 5]:
+    rgb = swap_channels(img, BGR -> RGB)
+    padded = pad(rgb, top=4, bottom=4, left=8, right=8, value=0)
+    resized = resize(padded, height=256, width=256, profile=Pillow12Bilinear)
+    cropped = center_crop(resized, height=224, width=224)
+    unit = scale_unit(cropped)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    chw = permute(norm, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = mobilenet_v3(batch)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    top5 = topk(probs, k=5, into=Prediction)
+    clean = sanitize(top5, policy="topk_bounds(k=5,classes=1000)")
+    return clean

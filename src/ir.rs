@@ -1,4 +1,4 @@
-use crate::types::{parse_f32_list, Diagnostic, Layout};
+use crate::types::{parse_f32_list, Color, Diagnostic, Layout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapUse {
@@ -17,6 +17,27 @@ pub enum Op {
         height: usize,
         width: usize,
         profile: String,
+    },
+    CenterCrop {
+        src: String,
+        height: usize,
+        width: usize,
+    },
+    Pad {
+        src: String,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        value: u8,
+    },
+    Grayscale {
+        src: String,
+    },
+    SwapChannels {
+        src: String,
+        from: Color,
+        to: Color,
     },
     ScaleU8 {
         src: String,
@@ -180,6 +201,16 @@ fn expect_arity(op_name: &str, args: &[String], expected: usize, line: usize) ->
     Ok(())
 }
 
+fn parse_u8(raw: &str, label: &str, line: usize) -> Result<u8, Diagnostic> {
+    raw.parse::<u8>().map_err(|_| {
+        Diagnostic::new(
+            "E_BAD_ARG",
+            line,
+            format!("invalid {} byte '{}'; expected integer in 0..=255", label, raw),
+        )
+    })
+}
+
 fn parse_usize(raw: &str, label: &str, line: usize) -> Result<usize, Diagnostic> {
     raw.parse::<usize>().map_err(|_| {
         Diagnostic::new(
@@ -205,6 +236,50 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
                 height: parse_usize(&args[1], "height", line)?,
                 width: parse_usize(&args[2], "width", line)?,
                 profile: args[3].clone(),
+            })
+        }
+        "@center_crop" => {
+            expect_arity(op_name, args, 3, line)?;
+            Ok(Op::CenterCrop {
+                src: validate_reg_id(&args[0], line)?,
+                height: parse_usize(&args[1], "height", line)?,
+                width: parse_usize(&args[2], "width", line)?,
+            })
+        }
+        "@pad" => {
+            expect_arity(op_name, args, 6, line)?;
+            Ok(Op::Pad {
+                src: validate_reg_id(&args[0], line)?,
+                top: parse_usize(&args[1], "top", line)?,
+                bottom: parse_usize(&args[2], "bottom", line)?,
+                left: parse_usize(&args[3], "left", line)?,
+                right: parse_usize(&args[4], "right", line)?,
+                value: parse_u8(&args[5], "value", line)?,
+            })
+        }
+        "@grayscale" => {
+            expect_arity(op_name, args, 1, line)?;
+            Ok(Op::Grayscale {
+                src: validate_reg_id(&args[0], line)?,
+            })
+        }
+        "@swap_channels" => {
+            expect_arity(op_name, args, 2, line)?;
+            let (from_s, to_s) = args[1].split_once("->").ok_or_else(|| {
+                Diagnostic::new(
+                    "E_SYNTAX",
+                    line,
+                    format!("expected color transition 'FROM->TO', got '{}'", args[1]),
+                )
+            })?;
+            let from = Color::parse(from_s.trim())
+                .map_err(|e| Diagnostic::new("E_COLOR_MISMATCH", line, e))?;
+            let to = Color::parse(to_s.trim())
+                .map_err(|e| Diagnostic::new("E_COLOR_MISMATCH", line, e))?;
+            Ok(Op::SwapChannels {
+                src: validate_reg_id(&args[0], line)?,
+                from,
+                to,
             })
         }
         "@scale_u8" => {
@@ -295,7 +370,7 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0 opcodes: @read, @resize, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @topk, @sanitize, @emit",
+            "allowed v0.4 opcodes: @read, @resize, @center_crop, @pad, @grayscale, @swap_channels, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @topk, @sanitize, @emit",
         )),
     }
 }
@@ -435,6 +510,24 @@ pub fn format_ir_program(prog: &Program) -> String {
                 width,
                 profile,
             } => out.push_str(&format!("@resize {} {} {} {}\n", src, height, width, profile)),
+            Op::CenterCrop { src, height, width } => {
+                out.push_str(&format!("@center_crop {} {} {}\n", src, height, width))
+            }
+            Op::Pad {
+                src,
+                top,
+                bottom,
+                left,
+                right,
+                value,
+            } => out.push_str(&format!(
+                "@pad {} {} {} {} {} {}\n",
+                src, top, bottom, left, right, value
+            )),
+            Op::Grayscale { src } => out.push_str(&format!("@grayscale {}\n", src)),
+            Op::SwapChannels { src, from, to } => {
+                out.push_str(&format!("@swap_channels {} {}->{}\n", src, from, to))
+            }
             Op::ScaleU8 { src } => out.push_str(&format!("@scale_u8 {}\n", src)),
             Op::Norm { src, mean, std } => out.push_str(&format!(
                 "@norm {} {} {}\n",

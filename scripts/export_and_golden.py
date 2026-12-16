@@ -9,7 +9,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import torch
 import torchvision.models as models
 
@@ -97,6 +97,43 @@ def main() -> None:
 
     (out_dir / "golden.txt").write_text("\n".join(golden_lines) + "\n", encoding="utf-8")
     print(f"Wrote {out_dir / 'golden.txt'}")
+
+    # Deterministic Pillow golden fixtures for v0.4.0 vision ops (grayscale, gray resize, center_crop, pad)
+    vh, vw = 17, 19
+    v_rgb = np.zeros((vh, vw, 3), dtype=np.uint8)
+    for y in range(vh):
+        for x in range(vw):
+            v_rgb[y, x, 0] = (y * 37 + x * 13 + 7) % 256
+            v_rgb[y, x, 1] = (y * 19 + x * 53 + 29) % 256
+            v_rgb[y, x, 2] = (y * 71 + x * 11 + 101) % 256
+    # Inject exact halfway tie pixels into row 0
+    ties = [
+        (0, 52, 184),
+        (1, 53, 185),
+        (2, 54, 186),
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (128, 128, 128),
+        (0, 0, 0),
+        (255, 255, 255),
+    ]
+    for idx, triple in enumerate(ties):
+        v_rgb[0, idx] = triple
+
+    v_pil_rgb = Image.fromarray(v_rgb, mode="RGB")
+    v_pil_gray = v_pil_rgb.convert("L")
+    v_pil_gray_res = v_pil_gray.resize((13, 25), Image.Resampling.BILINEAR)
+    top, left = (vh - 10) // 2, (vw - 11) // 2
+    v_pil_crop = v_pil_rgb.crop((left, top, left + 11, top + 10))
+    v_pil_pad = ImageOps.expand(v_pil_rgb, border=(2, 3, 4, 5), fill=(77, 77, 77))
+
+    (out_dir / "vision_rgb_17x19.bin").write_bytes(v_rgb.tobytes())
+    (out_dir / "vision_gray_17x19.bin").write_bytes(np.array(v_pil_gray, dtype=np.uint8).tobytes())
+    (out_dir / "vision_gray_resized_25x13.bin").write_bytes(np.array(v_pil_gray_res, dtype=np.uint8).tobytes())
+    (out_dir / "vision_crop_10x11.bin").write_bytes(np.array(v_pil_crop, dtype=np.uint8).tobytes())
+    (out_dir / "vision_pad_3_5_2_4_v77.bin").write_bytes(np.array(v_pil_pad, dtype=np.uint8).tobytes())
+    print("Wrote deterministic Pillow v0.4.0 vision-op golden fixtures (grayscale, gray resize, center_crop, pad)")
 
 
 if __name__ == "__main__":

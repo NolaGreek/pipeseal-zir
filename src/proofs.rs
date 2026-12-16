@@ -2,10 +2,12 @@ use crate::kernels::{
     checked_chw_index, checked_class_id_u32, checked_hwc_index, checked_image_byte_len, clip8,
     sink_allows_taint, transition_norm, transition_scale_u8, transition_softmax,
     transition_topk_allows, validate_topk_bounds_slice, validate_topk_policy_params, DomainTag,
+    bgr_to_gray_bt601_u8, checked_add_dim, checked_center_crop_offsets, checked_pad_dims,
+    color_expected_channels, rgb_to_gray_bt601_u8, transition_grayscale, transition_swap_channels,
     PRECISION_BITS,
 };
 use crate::manifest::RequireTaint;
-use crate::types::{DType, Taint};
+use crate::types::{Color, DType, Taint};
 
 fn any_taint() -> Taint {
     if kani::any() {
@@ -246,4 +248,185 @@ fn proof_domain_transitions_soundness() {
     }
 
     assert_eq!(transition_topk_allows(dom), dom == DomainTag::Probs);
+}
+
+fn any_color() -> Color {
+    let tag: u8 = kani::any();
+    kani::assume(tag < 4);
+    match tag {
+        0 => Color::Rgb,
+        1 => Color::Bgr,
+        2 => Color::Gray,
+        _ => Color::None,
+    }
+}
+
+/// BOUNDED PROOF 8: proves `checked_center_crop_offsets` returns `Some((top, left))` iff
+/// `0 < out_h <= in_h && 0 < out_w <= in_w`, satisfies locked integer-floor offsets
+/// `top = (in_h - out_h) / 2` and `left = (in_w - out_w) / 2`, keeps `top + out_h <= in_h`
+/// and `left + out_w <= in_w`, and keeps every output coordinate `(y, x)` strictly inside
+/// the source buffer bounds.
+#[kani::proof]
+fn proof_checked_center_crop_bounds_soundness() {
+    let in_h: usize = kani::any();
+    let in_w: usize = kani::any();
+    let out_h: usize = kani::any();
+    let out_w: usize = kani::any();
+    kani::assume(in_h <= 64 && in_w <= 64 && out_h <= 64 && out_w <= 64);
+
+    match checked_center_crop_offsets(in_h, in_w, out_h, out_w) {
+        Some((top, left)) => {
+            assert!(out_h > 0 && out_w > 0 && out_h <= in_h && out_w <= in_w);
+            assert_eq!(top, (in_h - out_h) / 2);
+            assert_eq!(left, (in_w - out_w) / 2);
+            assert!(top + out_h <= in_h);
+            assert!(left + out_w <= in_w);
+
+            let y: usize = kani::any();
+            let x: usize = kani::any();
+            kani::assume(y < out_h && x < out_w);
+            assert!(top + y < in_h);
+            assert!(left + x < in_w);
+        }
+        None => {
+            assert!(in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || out_h > in_h || out_w > in_w);
+        }
+    }
+}
+
+/// BOUNDED + BOUNDARY PROOF 9: proves `checked_pad_dims` and `checked_add_dim` never overflow,
+/// reject zero dimensions and overflow boundaries, and guarantee every copied source pixel
+/// `(y, x)` maps to `(y + top, x + left)` strictly within `(out_h, out_w, out_bytes)`.
+#[kani::proof]
+fn proof_checked_pad_dims_and_copy_in_bounds() {
+    let in_h: usize = kani::any();
+    let in_w: usize = kani::any();
+    let c: usize = kani::any();
+    let top: usize = kani::any();
+    let bottom: usize = kani::any();
+    let left: usize = kani::any();
+    let right: usize = kani::any();
+    kani::assume(in_h <= 32 && in_w <= 32 && c <= 4);
+    kani::assume(top <= 16 && bottom <= 16 && left <= 16 && right <= 16);
+
+    match checked_pad_dims(in_h, in_w, c, top, bottom, left, right) {
+        Some((out_h, out_w, out_bytes)) => {
+            assert!(in_h > 0 && in_w > 0 && c > 0);
+            assert_eq!(out_h, in_h + top + bottom);
+            assert_eq!(out_w, in_w + left + right);
+            assert_eq!(out_bytes, out_h * out_w * c);
+
+            let y: usize = kani::any();
+            let x: usize = kani::any();
+            let ch: usize = kani::any();
+            kani::assume(y < in_h && x < in_w && ch < c);
+            let dst = checked_hwc_index(y + top, x + left, ch, out_h, out_w, c)
+                .expect("padded destination pixel must be in bounds");
+            assert!(dst < out_bytes);
+        }
+        None => {
+            assert!(in_h == 0 || in_w == 0 || c == 0);
+        }
+    }
+
+    // Explicit overflow boundary checks
+    assert_eq!(checked_add_dim(usize::MAX, 1), None);
+    assert_eq!(checked_add_dim(10, 5), Some(15));
+    assert_eq!(checked_pad_dims(usize::MAX, 1, 3, 1, 0, 0, 0), None);
+    assert_eq!(checked_pad_dims(1, usize::MAX, 3, 0, 0, 1, 0), None);
+}
+
+/// EXHAUSTIVE PROOF 10 (`u8 x u8 x u8`): proves `rgb_to_gray_bt601_u8` and `bgr_to_gray_bt601_u8`
+/// never overflow `u32`, map every neutral gray `(v, v, v)` identically to `v`, satisfy
+/// channelwise monotonicity, satisfy BGR/RGB symmetry, and match Pillow's exact halfway ties.
+#[kani::proof]
+fn proof_rgb_to_gray_bt601_u8_exhaustive() {
+    let r: u8 = kani::any();
+    let g: u8 = kani::any();
+    let b: u8 = kani::any();
+    let v: u8 = kani::any();
+
+    // Exact neutral-gray identity (weights 19595 + 38470 + 7471 = 65536)
+    assert_eq!(rgb_to_gray_bt601_u8(v, v, v), v);
+
+    // BGR <-> RGB symmetry
+    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), rgb_to_gray_bt601_u8(r, g, b));
+
+    // Channelwise monotonicity
+    let r2: u8 = kani::any();
+    let g2: u8 = kani::any();
+    let b2: u8 = kani::any();
+    if r <= r2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r2, g, b));
+    }
+    if g <= g2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g2, b));
+    }
+    if b <= b2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g, b2));
+    }
+
+    // Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
+    assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
+    assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
+    assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
+    assert_eq!(rgb_to_gray_bt601_u8(0, 0, 255), 29);
+}
+
+/// EXHAUSTIVE PROOF 11: proves color channel counts, `@swap_channels` involution (`RGB <-> BGR`
+/// on `U255`/`Unit` only; rejects same-color, `Gray`, `None`, and `Norm`/`Logits`/`Probs`),
+/// and `@grayscale` soundness (`RGB`/`BGR` + `U255` -> `Gray`).
+#[kani::proof]
+fn proof_color_channels_and_swap_involution() {
+    let src = any_color();
+    let from = any_color();
+    let to = any_color();
+    let dom = any_domain_tag();
+
+    match src {
+        Color::Rgb | Color::Bgr => {
+            assert_eq!(color_expected_channels(src), Some(3));
+        }
+        Color::Gray => {
+            assert_eq!(color_expected_channels(src), Some(1));
+        }
+        Color::None => {
+            assert_eq!(color_expected_channels(src), None);
+        }
+    }
+
+    match transition_swap_channels(src, from, to, dom) {
+        Some(swapped) => {
+            assert!(matches!(dom, DomainTag::U255 | DomainTag::Unit));
+            assert_eq!(src, from);
+            assert_ne!(from, to);
+            assert!(matches!(from, Color::Rgb | Color::Bgr));
+            assert!(matches!(to, Color::Rgb | Color::Bgr));
+            assert_eq!(swapped, to);
+            // Involution: swapping back returns the original color
+            assert_eq!(transition_swap_channels(swapped, to, from, dom), Some(src));
+        }
+        None => {
+            let valid = matches!(dom, DomainTag::U255 | DomainTag::Unit)
+                && src == from
+                && matches!((from, to), (Color::Rgb, Color::Bgr) | (Color::Bgr, Color::Rgb));
+            assert!(!valid);
+        }
+    }
+    // Norm tensors are explicitly rejected for v0.4.0 @swap_channels
+    assert_eq!(
+        transition_swap_channels(Color::Rgb, Color::Rgb, Color::Bgr, DomainTag::Norm),
+        None
+    );
+
+    match transition_grayscale(src, dom) {
+        Some(out_c) => {
+            assert_eq!(dom, DomainTag::U255);
+            assert!(matches!(src, Color::Rgb | Color::Bgr));
+            assert_eq!(out_c, Color::Gray);
+        }
+        None => {
+            assert!(!(dom == DomainTag::U255 && matches!(src, Color::Rgb | Color::Bgr)));
+        }
+    }
 }

@@ -329,7 +329,7 @@ enum PipeExprKind {
     Float(f64),
     Str(String),
     Tuple(Vec<PipeExpr>),
-    LayoutTransition { from: Layout, to: Layout },
+    Transition { from: String, to: String },
     Call { callee: String, args: Vec<PipeArg> },
 }
 
@@ -785,17 +785,8 @@ impl PipeParser {
                         }
                         "color" => {
                             let (v, vline) = self.expect_ident("color")?;
-                            color = match v.as_str() {
-                                "RGB" => Color::Rgb,
-                                "None" => Color::None,
-                                other => {
-                                    return Err(Diagnostic::new(
-                                        "E_PIPE_UNSUPPORTED",
-                                        vline,
-                                        format!("unsupported color '{}' in v0.3.0 .zir lowering", other),
-                                    ))
-                                }
-                            };
+                            color = Color::parse(&v)
+                                .map_err(|e| Diagnostic::new("E_COLOR_MISMATCH", vline, e))?;
                         }
                         "domain" => domain = Some(self.parse_domain()?),
                         _ => {
@@ -814,6 +805,22 @@ impl PipeParser {
                 let domain = domain.ok_or_else(|| {
                     Diagnostic::new("E_PIPE_SYNTAX", line, "Tensor/Image requires domain=...")
                 })?;
+                if let (Some(exp_c), Some(ch_ax)) =
+                    (color.expected_channels(), layout.channel_axis())
+                {
+                    if let Some(Dim::Fixed(actual_c)) = shape.get(ch_ax) {
+                        if *actual_c != exp_c {
+                            return Err(Diagnostic::new(
+                                "E_COLOR_MISMATCH",
+                                line,
+                                format!(
+                                    "color {} requires {} channel(s) on axis {}, found {}",
+                                    color, exp_c, ch_ax, actual_c
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Ok(ValueType::Tensor(TensorType {
                     dtype,
                     shape,
@@ -927,13 +934,12 @@ impl PipeParser {
                     })
                 } else if self.peek().kind == TokenKind::Arrow {
                     self.advance();
-                    let (to_s, to_line) = self.expect_ident("target layout")?;
-                    let from = Layout::parse(&name)
-                        .map_err(|e| Diagnostic::new("E_PIPE_SYNTAX", tok.line, e))?;
-                    let to = Layout::parse(&to_s)
-                        .map_err(|e| Diagnostic::new("E_PIPE_SYNTAX", to_line, e))?;
+                    let (to_s, _to_line) = self.expect_ident("transition target")?;
                     Ok(PipeExpr {
-                        kind: PipeExprKind::LayoutTransition { from, to },
+                        kind: PipeExprKind::Transition {
+                            from: name,
+                            to: to_s,
+                        },
                         line: tok.line,
                     })
                 } else {
@@ -972,6 +978,17 @@ fn find_arg<'a>(
         line,
         format!("{}() missing required argument '{}'", callee, key),
     ))
+}
+
+fn expr_to_u8(expr: &PipeExpr, label: &str) -> Result<u8, Diagnostic> {
+    match expr.kind {
+        PipeExprKind::Int(v) if (0..=255).contains(&v) => Ok(v as u8),
+        _ => Err(Diagnostic::new(
+            "E_BAD_ARG",
+            expr.line,
+            format!("'{}' must be an integer in 0..=255", label),
+        )),
+    }
 }
 
 fn expr_to_usize(expr: &PipeExpr, label: &str) -> Result<usize, Diagnostic> {
@@ -1142,6 +1159,118 @@ impl LowerCtx {
                         });
                         Ok(dst)
                     }
+                    "center_crop" => {
+                        if args.is_empty() {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "center_crop() expects (img, height=H, width=W)",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let height = expr_to_usize(
+                            find_arg(args, 1, "height", "center_crop", expr.line)?,
+                            "height",
+                        )?;
+                        let width = expr_to_usize(
+                            find_arg(args, 2, "width", "center_crop", expr.line)?,
+                            "width",
+                        )?;
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::CenterCrop { src, height, width },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
+                    "pad" => {
+                        if args.is_empty() {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "pad() expects (img, top=T, bottom=B, left=L, right=R, value=V)",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let top =
+                            expr_to_usize(find_arg(args, 1, "top", "pad", expr.line)?, "top")?;
+                        let bottom = expr_to_usize(
+                            find_arg(args, 2, "bottom", "pad", expr.line)?,
+                            "bottom",
+                        )?;
+                        let left =
+                            expr_to_usize(find_arg(args, 3, "left", "pad", expr.line)?, "left")?;
+                        let right = expr_to_usize(
+                            find_arg(args, 4, "right", "pad", expr.line)?,
+                            "right",
+                        )?;
+                        let value =
+                            expr_to_u8(find_arg(args, 5, "value", "pad", expr.line)?, "value")?;
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::Pad {
+                                src,
+                                top,
+                                bottom,
+                                left,
+                                right,
+                                value,
+                            },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
+                    "grayscale" => {
+                        if args.len() != 1 {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "grayscale() expects exactly 1 argument",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::Grayscale { src },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
+                    "swap_channels" => {
+                        if args.len() != 2 {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "swap_channels() expects (img, RGB -> BGR)",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let (from, to) = match &args[1].value.kind {
+                            PipeExprKind::Transition { from, to } => (
+                                Color::parse(from)
+                                    .map_err(|e| Diagnostic::new("E_COLOR_MISMATCH", args[1].line, e))?,
+                                Color::parse(to)
+                                    .map_err(|e| Diagnostic::new("E_COLOR_MISMATCH", args[1].line, e))?,
+                            ),
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    "E_PIPE_SYNTAX",
+                                    args[1].line,
+                                    "swap_channels() second argument must be a color transition like RGB -> BGR",
+                                ))
+                            }
+                        };
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::SwapChannels { src, from, to },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
                     "permute" => {
                         if args.len() != 2 {
                             return Err(Diagnostic::new(
@@ -1151,8 +1280,13 @@ impl LowerCtx {
                             ));
                         }
                         let src = self.lower_expr(&args[0].value)?;
-                        let (from, to) = match args[1].value.kind {
-                            PipeExprKind::LayoutTransition { from, to } => (from, to),
+                        let (from, to) = match &args[1].value.kind {
+                            PipeExprKind::Transition { from, to } => (
+                                Layout::parse(from)
+                                    .map_err(|e| Diagnostic::new("E_PIPE_SYNTAX", args[1].line, e))?,
+                                Layout::parse(to)
+                                    .map_err(|e| Diagnostic::new("E_PIPE_SYNTAX", args[1].line, e))?,
+                            ),
                             _ => {
                                 return Err(Diagnostic::new(
                                     "E_PIPE_SYNTAX",

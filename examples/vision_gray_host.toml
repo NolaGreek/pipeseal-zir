@@ -1,0 +1,20 @@
+# Host-owned capability policy manifest for v0.4.0 grayscale + 1-channel norm pipeline
+[caps."cap.input.rgb_u8"]
+kind = "input"
+type = "u8[H,W,3]:HWC:RGB:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.gray_net"]
+kind = "onnx"
+path = "fixtures/gray_net.onnx"
+input = "f32[1,1,64,64]:NCHW:Gray:Norm(0.5|0.25)"
+output = "f32[1,10]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.top3_clean"]
+kind = "sink"
+type = "List[Prediction,3]"
+require_taint = "Clean"
+allowed_sanitizers = ["topk_bounds(k=3,classes=10)"]
+max_uses = 1

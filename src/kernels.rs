@@ -1,5 +1,5 @@
 use crate::manifest::RequireTaint;
-use crate::types::{DType, Domain, Taint};
+use crate::types::{Color, DType, Domain, Taint};
 
 /// Fixed-point fractional precision matching Pillow < 13.0 bilinear resampling (`32 - 8 - 2`).
 pub const PRECISION_BITS: i32 = 22;
@@ -191,4 +191,100 @@ pub fn transition_softmax(dtype: DType, domain: DomainTag) -> Option<(DType, Dom
 #[inline]
 pub fn transition_topk_allows(domain: DomainTag) -> bool {
     domain == DomainTag::Probs
+}
+
+/// Checked dimension addition (`dim + delta`) rejecting `usize` overflow.
+#[inline]
+pub fn checked_add_dim(dim: usize, delta: usize) -> Option<usize> {
+    dim.checked_add(delta)
+}
+
+/// Checked center-crop offsets using locked integer-floor convention:
+/// `top = (in_h - out_h) / 2`, `left = (in_w - out_w) / 2`.
+/// Returns `None` if any dimension is zero or `out > in`.
+#[inline]
+pub fn checked_center_crop_offsets(
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Option<(usize, usize)> {
+    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || out_h > in_h || out_w > in_w {
+        return None;
+    }
+    Some(((in_h - out_h) / 2, (in_w - out_w) / 2))
+}
+
+/// Checked constant-pad output dimensions and flat buffer length `(out_h, out_w, out_bytes)`.
+/// Rejects zero input dimensions, zero channels, or any `usize` overflow.
+#[inline]
+pub fn checked_pad_dims(
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+) -> Option<(usize, usize, usize)> {
+    let _in_bytes = checked_image_byte_len(in_h, in_w, channels)?;
+    let out_h = in_h.checked_add(top)?.checked_add(bottom)?;
+    let out_w = in_w.checked_add(left)?.checked_add(right)?;
+    let out_bytes = checked_image_byte_len(out_h, out_w, channels)?;
+    Some((out_h, out_w, out_bytes))
+}
+
+/// Bit-exact Pillow (`Convert.c` `L24` + `0x8000`) BT.601 fixed-point RGB -> L grayscale:
+/// `((r * 19595 + g * 38470 + b * 7471 + 32768) >> 16) as u8`.
+/// Weights sum to exactly `65536`, preserving every neutral gray `(v, v, v) -> v`.
+#[inline]
+pub fn rgb_to_gray_bt601_u8(r: u8, g: u8, b: u8) -> u8 {
+    let acc: u32 = (r as u32) * 19595 + (g as u32) * 38470 + (b as u32) * 7471 + 32768;
+    (acc >> 16) as u8
+}
+
+/// Bit-exact Pillow BT.601 fixed-point BGR -> L grayscale (swaps R/B channels).
+#[inline]
+pub fn bgr_to_gray_bt601_u8(b: u8, g: u8, r: u8) -> u8 {
+    rgb_to_gray_bt601_u8(r, g, b)
+}
+
+/// Pure channel-count lookup for color spaces (`RGB`/`BGR` => 3, `Gray` => 1, `None` => None).
+#[inline]
+pub fn color_expected_channels(color: Color) -> Option<usize> {
+    color.expected_channels()
+}
+
+/// Pure transition rule for `@swap_channels`: allows `RGB <-> BGR` on `U255` or `Unit` domains only;
+/// rejects same-color no-ops, `Gray`, `None`, and `Norm`/`Logits`/`Probs`.
+#[inline]
+pub fn transition_swap_channels(
+    src_color: Color,
+    from: Color,
+    to: Color,
+    domain: DomainTag,
+) -> Option<Color> {
+    if !matches!(domain, DomainTag::U255 | DomainTag::Unit) {
+        return None;
+    }
+    if src_color != from {
+        return None;
+    }
+    match (from, to) {
+        (Color::Rgb, Color::Bgr) => Some(Color::Bgr),
+        (Color::Bgr, Color::Rgb) => Some(Color::Rgb),
+        _ => None,
+    }
+}
+
+/// Pure transition rule for `@grayscale`: allows `RGB`/`BGR` in `U255` domain only -> `Color::Gray`.
+#[inline]
+pub fn transition_grayscale(src_color: Color, domain: DomainTag) -> Option<Color> {
+    if domain != DomainTag::U255 {
+        return None;
+    }
+    match src_color {
+        Color::Rgb | Color::Bgr => Some(Color::Gray),
+        Color::Gray | Color::None => None,
+    }
 }

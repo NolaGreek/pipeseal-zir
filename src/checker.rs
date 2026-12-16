@@ -1,4 +1,5 @@
 use crate::ir::{Op, Program};
+use crate::kernels::{transition_grayscale, transition_swap_channels, DomainTag};
 use crate::manifest::{CapKind, CapSpec, HostManifest, RequireTaint};
 use crate::types::{Color, DType, Diagnostic, Dim, Domain, Layout, Taint, TensorType, ValueType};
 use std::collections::BTreeMap;
@@ -226,14 +227,14 @@ pub fn check_program(
                 if t.dtype != DType::U8
                     || t.shape.len() != 3
                     || t.layout != Layout::Hwc
-                    || t.color != Color::Rgb
+                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
                     || t.domain != Domain::U255
                 {
                     return Err(Diagnostic::new(
                         "E_TYPE_MISMATCH",
                         line,
                         format!(
-                            "@resize(pil12) requires u8[H,W,C]:HWC:RGB:U255, got {}",
+                            "@resize(pil12) requires u8[H,W,C]:HWC:(RGB|BGR|Gray):U255, got {}",
                             t
                         ),
                     ));
@@ -242,7 +243,7 @@ pub fn check_program(
                     dtype: DType::U8,
                     shape: vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()],
                     layout: Layout::Hwc,
-                    color: Color::Rgb,
+                    color: t.color,
                     domain: Domain::U255,
                 });
                 let taint = prev.taint;
@@ -250,6 +251,290 @@ pub fn check_program(
                 steps.push(CheckedStep {
                     line,
                     label: format!("{} = @resize {} {} {} {}", dst, src, height, width, profile),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::CenterCrop { src, height, width } => {
+                if *height == 0 || *width == 0 {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        "@center_crop height and width must be greater than 0",
+                    ));
+                }
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@center_crop", line)?;
+                let valid_dtype_domain = matches!(
+                    (t.dtype, &t.domain),
+                    (DType::U8, Domain::U255)
+                        | (DType::F32, Domain::Unit)
+                        | (DType::F32, Domain::Norm { .. })
+                );
+                if t.shape.len() != 3
+                    || t.layout != Layout::Hwc
+                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
+                    || !valid_dtype_domain
+                {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!(
+                            "@center_crop requires HWC (RGB|BGR|Gray) tensor in u8:U255 or f32:(Unit|Norm), got {}",
+                            t
+                        ),
+                    ));
+                }
+                if let Dim::Fixed(in_h) = t.shape[0] {
+                    if *height > in_h {
+                        return Err(Diagnostic::new(
+                            "E_BAD_ARG",
+                            line,
+                            format!(
+                                "@center_crop height {} exceeds static input height {}",
+                                height, in_h
+                            ),
+                        ));
+                    }
+                }
+                if let Dim::Fixed(in_w) = t.shape[1] {
+                    if *width > in_w {
+                        return Err(Diagnostic::new(
+                            "E_BAD_ARG",
+                            line,
+                            format!(
+                                "@center_crop width {} exceeds static input width {}",
+                                width, in_w
+                            ),
+                        ));
+                    }
+                }
+                let mut next = t.clone();
+                next.shape = vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()];
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @center_crop {} {} {}", dst, src, height, width),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Pad {
+                src,
+                top,
+                bottom,
+                left,
+                right,
+                value,
+            } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@pad", line)?;
+                if t.dtype != DType::U8 || t.domain != Domain::U255 {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!("@pad requires u8 tensor in U255 domain, got {}", t),
+                    ));
+                }
+                if t.shape.len() != 3
+                    || t.layout != Layout::Hwc
+                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
+                {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!("@pad requires u8[H,W,C]:HWC:(RGB|BGR|Gray):U255, got {}", t),
+                    ));
+                }
+                let pad_h = top.checked_add(*bottom).ok_or_else(|| {
+                    Diagnostic::new("E_BAD_ARG", line, "@pad top + bottom overflows usize")
+                })?;
+                let pad_w = left.checked_add(*right).ok_or_else(|| {
+                    Diagnostic::new("E_BAD_ARG", line, "@pad left + right overflows usize")
+                })?;
+                let new_h = match &t.shape[0] {
+                    Dim::Fixed(h) => {
+                        let sum = h.checked_add(pad_h).ok_or_else(|| {
+                            Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                "@pad output height overflows usize",
+                            )
+                        })?;
+                        Dim::Fixed(sum)
+                    }
+                    Dim::Sym(s) => Dim::Sym(s.clone()),
+                };
+                let new_w = match &t.shape[1] {
+                    Dim::Fixed(w) => {
+                        let sum = w.checked_add(pad_w).ok_or_else(|| {
+                            Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                "@pad output width overflows usize",
+                            )
+                        })?;
+                        Dim::Fixed(sum)
+                    }
+                    Dim::Sym(s) => Dim::Sym(s.clone()),
+                };
+                let mut next = t.clone();
+                next.shape = vec![new_h, new_w, t.shape[2].clone()];
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!(
+                        "{} = @pad {} {} {} {} {} {}",
+                        dst, src, top, bottom, left, right, value
+                    ),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::Grayscale { src } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@grayscale", line)?;
+                if t.dtype != DType::U8 || t.domain != Domain::U255 {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!("@grayscale requires u8 tensor in U255 domain, got {}", t),
+                    ));
+                }
+                if t.shape.len() != 3 || !matches!(t.layout, Layout::Hwc | Layout::Chw) {
+                    return Err(Diagnostic::new(
+                        "E_LAYOUT_MISMATCH",
+                        line,
+                        format!("@grayscale requires rank-3 HWC or CHW tensor, got {}", t),
+                    ));
+                }
+                let out_color =
+                    transition_grayscale(t.color, DomainTag::of(&t.domain)).ok_or_else(|| {
+                        Diagnostic::new(
+                            "E_COLOR_MISMATCH",
+                            line,
+                            format!("@grayscale requires RGB or BGR input, got color {}", t.color),
+                        )
+                    })?;
+                let ch_ax = t.layout.channel_axis().unwrap();
+                if t.shape[ch_ax] != Dim::Fixed(3) {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!("@grayscale requires 3 channels on axis {}, got {}", ch_ax, t),
+                    ));
+                }
+                let mut next = t.clone();
+                next.shape[ch_ax] = Dim::Fixed(1);
+                next.color = out_color;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @grayscale {}", dst, src),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::SwapChannels { src, from, to } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@swap_channels", line)?;
+                if t.shape.len() != 3 || !matches!(t.layout, Layout::Hwc | Layout::Chw) {
+                    return Err(Diagnostic::new(
+                        "E_LAYOUT_MISMATCH",
+                        line,
+                        format!(
+                            "@swap_channels requires rank-3 HWC or CHW tensor, got {}",
+                            t
+                        ),
+                    ));
+                }
+                let valid_dtype_domain = matches!(
+                    (t.dtype, &t.domain),
+                    (DType::U8, Domain::U255) | (DType::F32, Domain::Unit)
+                );
+                if !valid_dtype_domain {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!(
+                            "@swap_channels requires u8:U255 or f32:Unit (Norm is not supported), got {}",
+                            t
+                        ),
+                    ));
+                }
+                let out_color =
+                    transition_swap_channels(t.color, *from, *to, DomainTag::of(&t.domain))
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                "E_COLOR_MISMATCH",
+                                line,
+                                format!(
+                                    "@swap_channels {}->{} invalid for input color {} (only RGB<->BGR supported)",
+                                    from, to, t.color
+                                ),
+                            )
+                        })?;
+                let ch_ax = t.layout.channel_axis().unwrap();
+                if t.shape[ch_ax] != Dim::Fixed(3) {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!(
+                            "@swap_channels requires 3 channels on axis {}, got {}",
+                            ch_ax, t
+                        ),
+                    ));
+                }
+                let mut next = t.clone();
+                next.color = out_color;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @swap_channels {} {}->{}", dst, src, from, to),
                     ty: out_ty.clone(),
                     taint,
                 });
