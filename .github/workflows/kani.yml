@@ -1,0 +1,43 @@
+name: Kani Symbolic Proofs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'src/lib.rs'
+      - 'src/types.rs'
+      - 'src/manifest.rs'
+      - 'src/codegen.rs'
+      - 'src/kernels.rs'
+      - 'src/proofs.rs'
+      - '.github/workflows/kani.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'src/lib.rs'
+      - 'src/types.rs'
+      - 'src/manifest.rs'
+      - 'src/codegen.rs'
+      - 'src/kernels.rs'
+      - 'src/proofs.rs'
+      - '.github/workflows/kani.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install and set up Kani 0.68.0 (locked)
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          cargo kani --version
+      - name: Run exhaustive and bounded Kani symbolic proof harnesses (lib target)
+        run: cargo kani --lib --output-format terse
