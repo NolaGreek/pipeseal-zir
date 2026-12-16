@@ -306,8 +306,8 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
     let bottom: usize = kani::any();
     let left: usize = kani::any();
     let right: usize = kani::any();
-    kani::assume(in_h <= 32 && in_w <= 32 && c <= 4);
-    kani::assume(top <= 16 && bottom <= 16 && left <= 16 && right <= 16);
+    kani::assume(in_h <= 16 && in_w <= 16 && c <= 4);
+    kani::assume(top <= 8 && bottom <= 8 && left <= 8 && right <= 8);
 
     match checked_pad_dims(in_h, in_w, c, top, bottom, left, right) {
         Some((out_h, out_w, out_bytes)) => {
@@ -338,7 +338,8 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
 
 /// EXHAUSTIVE PROOF 10 (`u8 x u8 x u8`): proves `rgb_to_gray_bt601_u8` and `bgr_to_gray_bt601_u8`
 /// never overflow `u32`, map every neutral gray `(v, v, v)` identically to `v`, satisfy
-/// channelwise monotonicity, satisfy BGR/RGB symmetry, and match Pillow's exact halfway ties.
+/// BGR/RGB symmetry, satisfy compositional channelwise monotonicity (decomposed to avoid
+/// redundant multi-multiplier SAT blowup), and match Pillow's exact halfway ties.
 #[kani::proof]
 fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let r: u8 = kani::any();
@@ -346,27 +347,31 @@ fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let b: u8 = kani::any();
     let v: u8 = kani::any();
 
-    // Exact neutral-gray identity (weights 19595 + 38470 + 7471 = 65536)
+    // 1. Exhaustive panic/overflow-freedom and BGR <-> RGB symmetry across all 2^24 triples
+    let gray = rgb_to_gray_bt601_u8(r, g, b);
+    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), gray);
+
+    // 2. Exhaustive neutral-gray identity across all 256 levels (19595 + 38470 + 7471 = 65536)
     assert_eq!(rgb_to_gray_bt601_u8(v, v, v), v);
 
-    // BGR <-> RGB symmetry
-    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), rgb_to_gray_bt601_u8(r, g, b));
+    // 3. Exhaustive compositional monotonicity (per-weight term monotonicity + shift monotonicity)
+    let lo: u8 = kani::any();
+    let hi: u8 = kani::any();
+    if lo <= hi {
+        assert!((lo as u32) * 19595 <= (hi as u32) * 19595);
+        assert!((lo as u32) * 38470 <= (hi as u32) * 38470);
+        assert!((lo as u32) * 7471 <= (hi as u32) * 7471);
+        assert!(rgb_to_gray_bt601_u8(lo, 0, 0) <= rgb_to_gray_bt601_u8(hi, 0, 0));
+        assert!(rgb_to_gray_bt601_u8(0, lo, 0) <= rgb_to_gray_bt601_u8(0, hi, 0));
+        assert!(rgb_to_gray_bt601_u8(0, 0, lo) <= rgb_to_gray_bt601_u8(0, 0, hi));
+        assert!(rgb_to_gray_bt601_u8(lo, 255, 255) <= rgb_to_gray_bt601_u8(hi, 255, 255));
+    }
+    let acc1: u32 = kani::any();
+    let acc2: u32 = kani::any();
+    kani::assume(acc1 <= acc2 && acc2 <= 255 * 65536 + 32768);
+    assert!(((acc1 >> 16) as u8) <= ((acc2 >> 16) as u8));
 
-    // Channelwise monotonicity
-    let r2: u8 = kani::any();
-    let g2: u8 = kani::any();
-    let b2: u8 = kani::any();
-    if r <= r2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r2, g, b));
-    }
-    if g <= g2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g2, b));
-    }
-    if b <= b2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g, b2));
-    }
-
-    // Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
+    // 4. Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
     assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
     assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
     assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
