@@ -46,7 +46,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          python3 -m pip install onnx pillow numpy
+          python3 -m pip install onnx "pillow<13" numpy
       - name: Export static MobileNetV3-Small ONNX and Pillow golden fixtures
         run: python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
       - name: Emit Rust from examples/mobilenet.pipe and examples/mobilenet.zir and confirm byte-for-byte determinism
