@@ -6,7 +6,10 @@ on:
     branches: [main]
     paths:
       - 'src/codegen.rs'
+      - 'src/pipe.rs'
+      - 'src/workspace.rs'
       - 'examples/mobilenet.zir'
+      - 'examples/mobilenet.pipe'
       - 'examples/host.toml'
       - 'integration/burn-parity/**'
       - 'scripts/export_and_golden.py'
@@ -14,7 +17,10 @@ on:
   pull_request:
     paths:
       - 'src/codegen.rs'
+      - 'src/pipe.rs'
+      - 'src/workspace.rs'
       - 'examples/mobilenet.zir'
+      - 'examples/mobilenet.pipe'
       - 'examples/host.toml'
       - 'integration/burn-parity/**'
       - 'scripts/export_and_golden.py'
@@ -43,10 +49,12 @@ jobs:
           python3 -m pip install onnx pillow numpy
       - name: Export static MobileNetV3-Small ONNX and PyTorch golden fixtures
         run: python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
-      - name: Emit Rust from examples/mobilenet.zir via zir emit-rs and confirm determinism
+      - name: Emit Rust from examples/mobilenet.pipe and examples/mobilenet.zir and confirm byte-for-byte determinism
         run: |
-          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out integration/burn-parity/src/generated.rs
+          cargo run --release -- emit-rs examples/mobilenet.pipe --manifest examples/host.toml --out integration/burn-parity/src/generated.rs
           git diff --exit-code integration/burn-parity/src/generated.rs
+          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated_zir.rs
+          diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
       - name: Check #![no_std] Burn 0.22 library compilation
         run: cargo check --manifest-path integration/burn-parity/Cargo.toml --lib
       - name: Run live Burn 0.22 MobileNetV3-Small parity and runtime @sanitize tests
