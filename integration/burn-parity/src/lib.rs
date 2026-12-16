@@ -122,11 +122,11 @@ mod tests {
             );
 
             // 2. Parse PyTorch golden Top-5
-            let expected_top5: Vec<(usize, f32)> = parts[5]
+            let expected_top5: Vec<(u32, f32)> = parts[5]
                 .split(',')
                 .map(|pair| {
                     let (cid, sc) = pair.split_once(':').unwrap();
-                    (cid.parse::<usize>().unwrap(), sc.parse::<f32>().unwrap())
+                    (cid.parse::<u32>().unwrap(), sc.parse::<f32>().unwrap())
                 })
                 .collect();
             assert_eq!(expected_top5.len(), 5);

@@ -1,12 +1,19 @@
 [package]
 name = "pipeseal-zir"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Zero-dependency Rust parser, static verifier, and Burn 0.22 code generator for a capability-gated, taint-tracked SSA IR (.zir)"
+description = "Zero-dependency Rust library and CLI unifying .pipe lowering, capability-gated taint-tracked tensor SSA IR (.zir), Burn 0.22 + PyO3 + C ABI + Wasm workspace codegen, and Kani symbolic proofs"
 license = "MIT OR Apache-2.0"
+
+[lib]
+name = "pipeseal_zir"
+path = "src/lib.rs"
 
 [[bin]]
 name = "zir"
 path = "src/main.rs"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -405,3 +405,54 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
 
     Ok(Program { uses, instructions })
 }
+
+
+fn format_f32_tuple(vals: &[f32]) -> String {
+    let items: Vec<String> = vals.iter().map(|v| format!("{}", v)).collect();
+    format!("({})", items.join(","))
+}
+
+/// Formats an `ir::Program` into canonical `.zir` SSA text that round-trips cleanly
+/// through `parse_ir`.
+pub fn format_ir_program(prog: &Program) -> String {
+    let mut out = String::new();
+    for u in &prog.uses {
+        out.push_str(&format!("use {}: {}\n", u.cap_id, u.manifest_name));
+    }
+    if !prog.uses.is_empty() && !prog.instructions.is_empty() {
+        out.push('\n');
+    }
+    for inst in &prog.instructions {
+        if let Some(dst) = &inst.dst {
+            out.push_str(dst);
+            out.push_str(" = ");
+        }
+        match &inst.op {
+            Op::Read { cap_id } => out.push_str(&format!("@read {}\n", cap_id)),
+            Op::Resize {
+                src,
+                height,
+                width,
+                profile,
+            } => out.push_str(&format!("@resize {} {} {} {}\n", src, height, width, profile)),
+            Op::ScaleU8 { src } => out.push_str(&format!("@scale_u8 {}\n", src)),
+            Op::Norm { src, mean, std } => out.push_str(&format!(
+                "@norm {} {} {}\n",
+                src,
+                format_f32_tuple(mean),
+                format_f32_tuple(std)
+            )),
+            Op::Perm { src, from, to } => out.push_str(&format!("@perm {} {}->{}\n", src, from, to)),
+            Op::Unsq { src, axis } => out.push_str(&format!("@unsq {} {}\n", src, axis)),
+            Op::Infer { cap_id, src } => out.push_str(&format!("@infer {} {}\n", cap_id, src)),
+            Op::Sq { src, axis } => out.push_str(&format!("@sq {} {}\n", src, axis)),
+            Op::Softmax { src, axis } => out.push_str(&format!("@softmax {} {}\n", src, axis)),
+            Op::TopK { src, k } => out.push_str(&format!("@topk {} {}\n", src, k)),
+            Op::Sanitize { src, policy_id } => {
+                out.push_str(&format!("@sanitize {} {}\n", src, policy_id))
+            }
+            Op::Emit { cap_id, src } => out.push_str(&format!("@emit {} {}\n", cap_id, src)),
+        }
+    }
+    out
+}

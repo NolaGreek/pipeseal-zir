@@ -5,9 +5,10 @@ use core::fmt;
 
 const PRECISION_BITS: i32 = 22;
 
-#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prediction {
-    pub class_id: usize,
+    pub class_id: u32,
     pub score: f32,
 }
 
@@ -368,11 +369,11 @@ pub fn topk(probs: &[f32], k: usize) -> Result<Vec<Prediction>, PipelineError> {
     if k == 0 || k > probs.len() {
         return Err(PipelineError::ShapeMismatch);
     }
-    let mut indexed: Vec<Prediction> = probs
-        .iter()
-        .enumerate()
-        .map(|(class_id, &score)| Prediction { class_id, score })
-        .collect();
+    let mut indexed: Vec<Prediction> = Vec::with_capacity(probs.len());
+    for (idx, &score) in probs.iter().enumerate() {
+        let class_id = u32::try_from(idx).map_err(|_| PipelineError::InvalidDimensions)?;
+        indexed.push(Prediction { class_id, score });
+    }
     indexed.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -395,7 +396,7 @@ pub fn sanitize_topk_bounds(
     }
     let mut prev_score: Option<f32> = None;
     for p in &preds {
-        if p.class_id >= classes {
+        if (p.class_id as usize) >= classes {
             return Err(PipelineError::SanitizerViolation(
                 "class_id out of allowed bounds",
             ));

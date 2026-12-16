@@ -1,0 +1,25 @@
+# Deliberately omits sanitize(...) to verify honest E_TAINT_LEAK against Clean host sinks
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model mobilenet_v3 = onnx("fixtures/mobilenetv3_small.onnx"):
+    input:  Tensor[f32, [1, 3, 224, 224], layout=NCHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 1000], layout=NC, domain=Logits]
+
+pipeline classify(
+    img: Image[u8, [H, W, 3], layout=HWC, color=RGB, domain=Range(0, 255)]
+) -> List[Prediction, 5]:
+    resized = resize(img, height=224, width=224, profile=Pillow12Bilinear)
+    unit = scale_unit(resized)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    chw = permute(norm, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = mobilenet_v3(batch)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    return topk(probs, k=5, into=Prediction)
