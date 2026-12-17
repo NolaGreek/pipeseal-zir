@@ -13,6 +13,11 @@ pub mod model_b4 {
     include!(concat!(env!("OUT_DIR"), "/model/mobilenetv3_small_b4.rs"));
 }
 
+#[allow(warnings)]
+pub mod model_video3d {
+    include!(concat!(env!("OUT_DIR"), "/model/video_cnn3d.rs"));
+}
+
 pub mod generated;
 pub mod rt;
 
@@ -377,6 +382,156 @@ mod tests {
         println!(
             "STATIC BATCH4 & L2_NORM PARITY OK: 4/4 rows top5=5/5 (max_drift={:.3e}) | l2_norm_4x1000 max_drift={:.3e}",
             b4_max_drift, l2_max_drift
+        );
+    }
+
+    #[test]
+    fn end_to_end_video_cnn3d_clip_ring_buffer_and_sample_frames_parity_against_pytorch_golden() {
+        use burn::tensor::{Bytes, Device, Tensor, TensorData};
+
+        let fixtures_dir = Path::new("fixtures");
+        let vid_bpk = concat!(env!("OUT_DIR"), "/model/video_cnn3d.bpk");
+        let vid_weights = fs::read(vid_bpk).expect("missing video_cnn3d.bpk");
+        let device = Device::flex();
+        let model_v = crate::model_video3d::Model::from_bytes(Bytes::from_bytes_vec(vid_weights), &device);
+
+        // Helper matching exact generated_video.rs clip pipeline over model_video3d
+        let run_clip = |clip_u8: &[u8], h: usize, w: usize| -> Vec<rt::Prediction> {
+            let r_0 = rt::read_batch_image_u8(clip_u8, 4, h, w, 3).unwrap();
+            let r_1 = rt::resize_pil12_rgb_batch(&r_0, 4, h, w, 32, 32).unwrap();
+            let r_2 = rt::scale_u8(&r_1);
+            let r_3 = rt::norm_nhwc(
+                &r_2,
+                [0.485_f32, 0.456_f32, 0.406_f32],
+                [0.229_f32, 0.224_f32, 0.225_f32],
+            )
+            .unwrap();
+            let r_4 = rt::perm_thwc_to_cthw(&r_3, 4, 32, 32, 3).unwrap();
+            let r_5 = Tensor::<5>::from_data(TensorData::new(r_4, [1, 3, 4, 32, 32]), &device);
+            let r_6 = model_v.forward(r_5);
+            let r_7 = rt::squeeze_nc_to_c(r_6).unwrap();
+            let r_8 = rt::softmax_1d(&r_7).unwrap();
+            let r_9 = rt::topk(&r_8, 3).unwrap();
+            rt::sanitize_topk_bounds(r_9, 3, 10).unwrap()
+        };
+
+        // Load 10 frames of 48x64 RGB stream
+        let stream_raw = fs::read(fixtures_dir.join("video_stream_10x48x64.bin")).unwrap();
+        let frame_len = 48 * 64 * 3;
+        assert_eq!(stream_raw.len(), 10 * frame_len);
+
+        // Parse golden windows: `label|class0:score0,class1:score1,class2:score2`
+        let golden_txt = fs::read_to_string(fixtures_dir.join("golden_video.txt")).unwrap();
+        let mut expected: std::collections::BTreeMap<String, Vec<(u32, f32)>> =
+            std::collections::BTreeMap::new();
+        for raw_line in golden_txt.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (label, top3_s) = line.split_once('|').unwrap();
+            let top3: Vec<(u32, f32)> = top3_s
+                .split(',')
+                .map(|p| {
+                    let (cid, sc) = p.split_once(':').unwrap();
+                    (cid.parse::<u32>().unwrap(), sc.parse::<f32>().unwrap())
+                })
+                .collect();
+            expected.insert(label.to_string(), top3);
+        }
+
+        let mut max_video_drift = 0.0_f32;
+        let mut check_top3 = |label: &str, got: &[rt::Prediction]| {
+            let exp = &expected[label];
+            assert_eq!(got.len(), 3);
+            for j in 0..3 {
+                assert_eq!(got[j].class_id, exp[j].0, "video {} rank {} id mismatch", label, j);
+                let d = (got[j].score - exp[j].1).abs();
+                if d > max_video_drift {
+                    max_video_drift = d;
+                }
+                assert!(d <= 1e-4, "video {} rank {} drift {}", label, j, d);
+            }
+        };
+
+        // 1. Direct 4-frame clip [0, 1, 2, 3] vs PyTorch golden
+        let clip_0123 = &stream_raw[0..4 * frame_len];
+        let direct_0123 = run_clip(clip_0123, 48, 64);
+        check_top3("clip_0123", &direct_0123);
+
+        // 2. Stateful ring buffer (stride = 1): pushing frames 0..4 MUST be bit-identical to direct clip_0123,
+        //    and pushing frame 4 MUST wrap around chronologically to [1, 2, 3, 4]!
+        let mut ring1 = rt::FrameRingBuffer::new(4, 3, 1).unwrap();
+        assert!(!ring1.is_ready());
+        assert_eq!(ring1.buffered_frames(), 0);
+        for f in 0..3 {
+            let frame = &stream_raw[f * frame_len..(f + 1) * frame_len];
+            assert!(ring1.push_frame(frame, 48, 64).unwrap().is_none());
+            assert_eq!(ring1.buffered_frames(), f + 1);
+            assert!(!ring1.is_ready());
+        }
+        // Mid-stream invalid length and dimension changes MUST fail without mutating state
+        assert!(matches!(
+            ring1.push_frame(&[0u8; 10], 48, 64),
+            Err(rt::PipelineError::InputLength { .. })
+        ));
+        assert!(matches!(
+            ring1.push_frame(&vec![0u8; 32 * 32 * 3], 32, 32),
+            Err(rt::PipelineError::ShapeMismatch)
+        ));
+        assert_eq!(ring1.buffered_frames(), 3);
+
+        let assembled_0123 = ring1
+            .push_frame(&stream_raw[3 * frame_len..4 * frame_len], 48, 64)
+            .unwrap()
+            .expect("4th frame fills ring buffer");
+        assert!(ring1.is_ready());
+        assert_eq!(assembled_0123.as_slice(), clip_0123);
+        let stream_0123 = run_clip(&assembled_0123, 48, 64);
+        assert_eq!(stream_0123, direct_0123);
+
+        let assembled_1234 = ring1
+            .push_frame(&stream_raw[4 * frame_len..5 * frame_len], 48, 64)
+            .unwrap()
+            .expect("5th frame emits wrapped window [1,2,3,4]");
+        let stream_1234 = run_clip(&assembled_1234, 48, 64);
+        check_top3("clip_1234", &stream_1234);
+
+        // Reset unlocks dimensions cleanly
+        ring1.reset();
+        assert_eq!(ring1.buffered_frames(), 0);
+        assert!(!ring1.is_ready());
+
+        // 3. Stateful ring buffer (stride = 2) over frames 0..10:
+        //    accepts frames 0, 2, 4, 6 -> emits [0, 2, 4, 6] at f=6, skips f=7, emits [2, 4, 6, 8] at f=8, skips f=9!
+        let mut ring2 = rt::FrameRingBuffer::new(4, 3, 2).unwrap();
+        let mut emitted_at: Vec<(usize, Vec<u8>)> = Vec::new();
+        for f in 0..10 {
+            let frame = &stream_raw[f * frame_len..(f + 1) * frame_len];
+            if let Some(win) = ring2.push_frame(frame, 48, 64).unwrap() {
+                emitted_at.push((f, win));
+            }
+        }
+        assert_eq!(emitted_at.len(), 2);
+        assert_eq!(emitted_at[0].0, 6);
+        assert_eq!(emitted_at[1].0, 8);
+        check_top3("stride2_0246", &run_clip(&emitted_at[0].1, 48, 64));
+        check_top3("stride2_2468", &run_clip(&emitted_at[1].1, 48, 64));
+
+        // 4. @sample_frames (T_in=8 -> T_out=4 on frames 0..8 -> picks indices [0, 2, 4, 7]) vs PyTorch golden
+        let sampled_8_to_4 =
+            rt::sample_frames_thwc_u8(&stream_raw[0..8 * frame_len], 8, 4, 48, 64, 3).unwrap();
+        check_top3("sampled_0247", &run_clip(&sampled_8_to_4, 48, 64));
+
+        // 5. Verify CTHW <-> THWC and TCHW <-> THWC exact round-trips
+        let cthw = rt::perm_thwc_to_cthw_u8(clip_0123, 4, 48, 64, 3).unwrap();
+        assert_eq!(rt::perm_cthw_to_thwc_u8(&cthw, 3, 4, 48, 64).unwrap(), clip_0123);
+        let tchw = rt::perm_thwc_to_tchw_u8(clip_0123, 4, 48, 64, 3).unwrap();
+        assert_eq!(rt::perm_tchw_to_thwc_u8(&tchw, 4, 3, 48, 64).unwrap(), clip_0123);
+
+        println!(
+            "VIDEO 3D-CNN & RING BUFFER PARITY OK: clip_0123 (bit-exact stream), clip_1234, stride2 (0246, 2468), sample_frames (0247) | max_drift={:.3e}",
+            max_video_drift
         );
     }
 }

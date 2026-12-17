@@ -1,0 +1,27 @@
+# 4-frame 3D-CNN video clip & ring-buffer stream pipeline (THWC -> CTHW -> NCTHW Tensor<5>)
+struct Prediction:
+    class_id: u32
+    score: f32
+
+model video_cnn3d = onnx("fixtures/video_cnn3d.onnx"):
+    input:  Tensor[f32, [1, 3, 4, 32, 32], layout=NCTHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 10], layout=NC, domain=Logits]
+
+pipeline classify_video(
+    clip: Tensor[u8, [4, H, W, 3], layout=THWC, color=RGB, domain=Range(0, 255)]
+) -> List[Prediction, 3]:
+    resized = resize(clip, height=32, width=32, profile=Pillow12Bilinear)
+    unit = scale_unit(resized)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    cthw = permute(norm, THWC -> CTHW)
+    ncthw = unsqueeze(cthw, axis=0)
+    logits = video_cnn3d(ncthw)
+    squeezed = squeeze(logits, axis=0)
+    probs = softmax(squeezed, axis=0)
+    top3 = topk(probs, k=3, into=Prediction)
+    clean = sanitize(top3, policy="topk_bounds(k=3,classes=10)")
+    return clean

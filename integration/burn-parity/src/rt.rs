@@ -1794,3 +1794,492 @@ pub fn sanitize_finite_vec(
     }
     Ok(vals)
 }
+
+// ============================================================================
+// v0.6.0 Additive Video Clip (THWC/CTHW/TCHW), @sample_frames, and Ring Buffer
+// All single-image, batch, and L2-norm helpers above remain unmodified.
+// ============================================================================
+
+#[allow(dead_code)]
+pub fn sample_frames_thwc_u8(
+    src: &[u8],
+    t_in: usize,
+    t_out: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if t_in == 0 || t_out == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame_len = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = t_in
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_total = t_out
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for i in 0..t_out {
+        let src_t = if t_out == 1 {
+            0
+        } else {
+            i.checked_mul(t_in - 1)
+                .ok_or(PipelineError::InvalidDimensions)?
+                / (t_out - 1)
+        };
+        let start = src_t * frame_len;
+        out.extend_from_slice(&src[start..start + frame_len]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn sample_frames_thwc_f32(
+    src: &[f32],
+    t_in: usize,
+    t_out: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if t_in == 0 || t_out == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame_len = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = t_in
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_total = t_out
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for i in 0..t_out {
+        let src_t = if t_out == 1 {
+            0
+        } else {
+            i.checked_mul(t_in - 1)
+                .ok_or(PipelineError::InvalidDimensions)?
+                / (t_out - 1)
+        };
+        let start = src_t * frame_len;
+        out.extend_from_slice(&src[start..start + frame_len]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_thwc_to_cthw(
+    src: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let frame_len = hw
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let total = frames
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != total {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let thw = frames
+        .checked_mul(hw)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = vec![0.0_f32; total];
+    for t in 0..frames {
+        let t_src_base = t * frame_len;
+        let t_dst_off = t * hw;
+        for p in 0..hw {
+            let src_px = t_src_base + p * channels;
+            for c in 0..channels {
+                out[c * thw + t_dst_off + p] = src[src_px + c];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_thwc_to_cthw_u8(
+    src: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let frame_len = hw
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let total = frames
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != total {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let thw = frames
+        .checked_mul(hw)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = vec![0_u8; total];
+    for t in 0..frames {
+        let t_src_base = t * frame_len;
+        let t_dst_off = t * hw;
+        for p in 0..hw {
+            let src_px = t_src_base + p * channels;
+            for c in 0..channels {
+                out[c * thw + t_dst_off + p] = src[src_px + c];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_cthw_to_thwc(
+    src: &[f32],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let frame_len = hw
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let total = frames
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != total {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let thw = frames
+        .checked_mul(hw)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = vec![0.0_f32; total];
+    for t in 0..frames {
+        let t_dst_base = t * frame_len;
+        let t_src_off = t * hw;
+        for p in 0..hw {
+            let dst_px = t_dst_base + p * channels;
+            for c in 0..channels {
+                out[dst_px + c] = src[c * thw + t_src_off + p];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_cthw_to_thwc_u8(
+    src: &[u8],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let frame_len = hw
+        .checked_mul(channels)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let total = frames
+        .checked_mul(frame_len)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != total {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let thw = frames
+        .checked_mul(hw)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = vec![0_u8; total];
+    for t in 0..frames {
+        let t_dst_base = t * frame_len;
+        let t_src_off = t * hw;
+        for p in 0..hw {
+            let dst_px = t_dst_base + p * channels;
+            for c in 0..channels {
+                out[dst_px + c] = src[c * thw + t_src_off + p];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_thwc_to_tchw(
+    src: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    perm_nhwc_to_nchw(src, frames, height, width, channels)
+}
+
+#[allow(dead_code)]
+pub fn perm_thwc_to_tchw_u8(
+    src: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    perm_nhwc_to_nchw_u8(src, frames, height, width, channels)
+}
+
+#[allow(dead_code)]
+pub fn perm_tchw_to_thwc(
+    src: &[f32],
+    frames: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    perm_nchw_to_nhwc(src, frames, channels, height, width)
+}
+
+#[allow(dead_code)]
+pub fn perm_tchw_to_thwc_u8(
+    src: &[u8],
+    frames: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    perm_nchw_to_nhwc_u8(src, frames, channels, height, width)
+}
+
+#[allow(dead_code)]
+pub fn norm_cthw(
+    src: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<Vec<f32>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let plane = frames
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = plane
+        .checked_mul(3)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for c in 0..3 {
+        let m = mean[c];
+        let s = std[c];
+        let start = c * plane;
+        for &v in &src[start..start + plane] {
+            out.push((v - m) / s);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn norm_cthw_c1(
+    src: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    mean: [f32; 1],
+    std: [f32; 1],
+) -> Result<Vec<f32>, PipelineError> {
+    if frames == 0 || height == 0 || width == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = frames
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let m = mean[0];
+    let s = std[0];
+    let mut out = Vec::with_capacity(expected);
+    for &v in src {
+        out.push((v - m) / s);
+    }
+    Ok(out)
+}
+
+/// Bounded `T`-frame ring buffer for streaming video inference (`#![no_std]` + `alloc`).
+///
+/// Uses a bounded modular `stride_phase` in `0..frame_stride` (zero overflow on 24/7 streams),
+/// validates frame length and locked `(height, width)` *before* mutating internal state, and
+/// emits chronological `[T, H, W, C]` clips bit-identical to direct clip execution.
+#[allow(dead_code)]
+pub struct FrameRingBuffer {
+    capacity: usize,
+    channels: usize,
+    frame_stride: usize,
+    slots: Vec<Vec<u8>>,
+    write_pos: usize,
+    stored: usize,
+    stride_phase: usize,
+    locked_dims: Option<(usize, usize)>,
+}
+
+#[allow(dead_code)]
+impl FrameRingBuffer {
+    pub fn new(capacity: usize, channels: usize, frame_stride: usize) -> Result<Self, PipelineError> {
+        if capacity == 0 || channels == 0 || frame_stride == 0 {
+            return Err(PipelineError::InvalidDimensions);
+        }
+        let mut slots = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots.push(Vec::new());
+        }
+        Ok(Self {
+            capacity,
+            channels,
+            frame_stride,
+            slots,
+            write_pos: 0,
+            stored: 0,
+            stride_phase: 0,
+            locked_dims: None,
+        })
+    }
+
+    /// Validates `frame_u8` length and locked `(height, width)` before mutating state.
+    /// Returns `Ok(Some(clip_u8))` in chronological order when accepted and the buffer is full,
+    /// or `Ok(None)` when warming up or skipped by `frame_stride`.
+    pub fn push_frame(
+        &mut self,
+        frame_u8: &[u8],
+        height: usize,
+        width: usize,
+    ) -> Result<Option<Vec<u8>>, PipelineError> {
+        if height == 0 || width == 0 {
+            return Err(PipelineError::InvalidDimensions);
+        }
+        let frame_len = height
+            .checked_mul(width)
+            .and_then(|p| p.checked_mul(self.channels))
+            .ok_or(PipelineError::InvalidDimensions)?;
+        if frame_u8.len() != frame_len {
+            return Err(PipelineError::InputLength {
+                expected: frame_len,
+                actual: frame_u8.len(),
+            });
+        }
+        if let Some((lh, lw)) = self.locked_dims {
+            if lh != height || lw != width {
+                return Err(PipelineError::ShapeMismatch);
+            }
+        }
+        let total = self
+            .capacity
+            .checked_mul(frame_len)
+            .ok_or(PipelineError::InvalidDimensions)?;
+
+        // State mutation begins only after every guard succeeds.
+        if self.locked_dims.is_none() {
+            self.locked_dims = Some((height, width));
+        }
+        let accept = self.stride_phase == 0;
+        self.stride_phase = if self.stride_phase + 1 == self.frame_stride {
+            0
+        } else {
+            self.stride_phase + 1
+        };
+        if !accept {
+            return Ok(None);
+        }
+
+        self.slots[self.write_pos] = frame_u8.to_vec();
+        self.write_pos = if self.write_pos + 1 == self.capacity {
+            0
+        } else {
+            self.write_pos + 1
+        };
+        if self.stored < self.capacity {
+            self.stored += 1;
+        }
+        if self.stored < self.capacity {
+            return Ok(None);
+        }
+
+        let mut clip = Vec::with_capacity(total);
+        for i in 0..self.capacity {
+            let sum = self.write_pos + i;
+            let slot_idx = if sum >= self.capacity {
+                sum - self.capacity
+            } else {
+                sum
+            };
+            clip.extend_from_slice(&self.slots[slot_idx]);
+        }
+        Ok(Some(clip))
+    }
+
+    pub fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.clear();
+        }
+        self.write_pos = 0;
+        self.stored = 0;
+        self.stride_phase = 0;
+        self.locked_dims = None;
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        self.stored
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.stored == self.capacity
+    }
+
+    pub fn frame_stride(&self) -> usize {
+        self.frame_stride
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}

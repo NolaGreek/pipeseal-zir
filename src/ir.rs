@@ -39,6 +39,10 @@ pub enum Op {
         from: Color,
         to: Color,
     },
+    SampleFrames {
+        src: String,
+        count: usize,
+    },
     ScaleU8 {
         src: String,
     },
@@ -381,7 +385,7 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0.5 opcodes: @read, @resize, @center_crop, @pad, @grayscale, @swap_channels, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @l2_norm, @topk, @sanitize, @emit",
+            "allowed v0.6 opcodes: @read, @resize, @center_crop, @pad, @grayscale, @swap_channels, @sample_frames, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @l2_norm, @topk, @sanitize, @emit",
         )),
     }
 }
@@ -538,6 +542,9 @@ pub fn format_ir_program(prog: &Program) -> String {
             Op::Grayscale { src } => out.push_str(&format!("@grayscale {}\n", src)),
             Op::SwapChannels { src, from, to } => {
                 out.push_str(&format!("@swap_channels {} {}->{}\n", src, from, to))
+            }
+            Op::SampleFrames { src, count } => {
+                out.push_str(&format!("@sample_frames {} {}\n", src, count))
             }
             Op::ScaleU8 { src } => out.push_str(&format!("@scale_u8 {}\n", src)),
             Op::Norm { src, mean, std } => out.push_str(&format!(

@@ -88,17 +88,20 @@ mod proofs;
 
 pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState};
 pub use codegen::{
-    classify_sink_output, emit_rust, parse_finite_vec_batch_policy, parse_finite_vec_policy,
-    parse_topk_bounds_batch_policy, parse_topk_bounds_policy, OutputKind,
+    classify_sink_output, classify_video_input, emit_rust, parse_finite_vec_batch_policy,
+    parse_finite_vec_policy, parse_topk_bounds_batch_policy, parse_topk_bounds_policy, OutputKind,
+    VideoInputSpec,
 };
 pub use ir::{format_ir_program, parse_ir, CapUse, Instruction, Op, Program};
 pub use kernels::{
     bgr_to_gray_bt601_u8, checked_add_dim, checked_batch_image_byte_len, checked_batch_slice_range,
-    checked_center_crop_offsets, checked_chw_index, checked_class_id_u32, checked_hwc_index,
-    checked_image_byte_len, checked_pad_dims, clip8, color_expected_channels, rgb_to_gray_bt601_u8,
-    sink_allows_taint, transition_batch_softmax, transition_grayscale, transition_l2_norm,
-    transition_norm, transition_scale_u8, transition_softmax, transition_swap_channels,
-    transition_topk_allows, validate_finite_vec_batch_policy_params,
+    checked_center_crop_offsets, checked_chw_index, checked_class_id_u32, checked_cthw_index,
+    checked_hwc_index, checked_image_byte_len, checked_pad_dims, checked_tchw_index,
+    checked_thwc_index, clip8, color_expected_channels, rgb_to_gray_bt601_u8,
+    ring_buffer_chronological_slot, ring_buffer_step, sample_frame_source_index, sink_allows_taint,
+    transition_batch_softmax, transition_grayscale, transition_l2_norm, transition_norm,
+    transition_scale_u8, transition_softmax, transition_swap_channels, transition_topk_allows,
+    transition_unsq_axis0, validate_finite_vec_batch_policy_params,
     validate_finite_vec_policy_params, validate_finite_vec_slice,
     validate_topk_batch_policy_params, validate_topk_bounds_batch_slice,
     validate_topk_bounds_slice, validate_topk_policy_params, DomainTag, PRECISION_BITS,
@@ -1106,5 +1109,159 @@ use $s0:  cap.sink.top5_clean
         assert!(validate_topk_bounds_batch_slice(&[1, 2, 3, 4], &[0.8, 0.2, 0.3, 0.7], 2, 2, 10).is_err());
         assert!(validate_finite_vec_slice(&[0.0, 1.0, -0.5], 3).is_ok());
         assert!(validate_finite_vec_slice(&[0.0, f32::INFINITY, -0.5], 3).is_err());
+    }
+
+    const VIDEO_MANIFEST: &str = include_str!("../examples/video_host.toml");
+    const VIDEO_PIPE: &str = include_str!("../examples/video_cnn3d.pipe");
+    const VIDEO_ZIR: &str = include_str!("../examples/video_cnn3d.zir");
+    const VIDEO_EMBED_MANIFEST: &str = include_str!("../examples/video_embed_host.toml");
+    const VIDEO_EMBED_PIPE: &str = include_str!("../examples/video_embed.pipe");
+
+    #[test]
+    fn video_3d_pipe_and_zir_lower_and_emit_rank5_and_stream_identically() {
+        let lowered = lower_pipe_source(VIDEO_PIPE, VIDEO_MANIFEST).unwrap();
+        let rs_pipe = emit_rust_for_input(VIDEO_PIPE, VIDEO_MANIFEST, true).unwrap();
+        let rs_zir = emit_rust_source(VIDEO_ZIR, VIDEO_MANIFEST).unwrap();
+        let rs_lowered = emit_rust_source(&lowered, VIDEO_MANIFEST).unwrap();
+        assert_eq!(rs_pipe, rs_zir);
+        assert_eq!(rs_lowered, rs_zir);
+        assert!(rs_pipe.contains("pub const CLIP_FRAMES: usize = 4;"));
+        assert!(rs_pipe.contains("rt::perm_thwc_to_cthw(&r_3, 4, 32, 32, 3)?"));
+        assert!(rs_pipe.contains("Tensor::<5>::from_data(TensorData::new(r_4, [1, 3, 4, 32, 32]), &self.device)"));
+        assert!(rs_pipe.contains("pub struct ZirVideoStream"));
+        assert!(rs_pipe.contains("rt::FrameRingBuffer::new(4, 3, frame_stride)?"));
+        assert!(!rs_pipe.contains("pub fn run_batch("));
+        assert!(!rs_pipe.contains(".clone()"));
+    }
+
+    #[test]
+    fn video_workspace_emits_stream_sessions_across_all_4_targets() {
+        let ws = emit_workspace_for_input(VIDEO_PIPE, VIDEO_MANIFEST, true, None, None).unwrap();
+        let core_lib = &ws.files["core/src/lib.rs"];
+        let model_rs = &ws.files["core/src/model.rs"];
+        let py = &ws.files["bindings/python/src/lib.rs"];
+        let wasm = &ws.files["bindings/wasm/src/lib.rs"];
+        let c = &ws.files["bindings/c/src/lib.rs"];
+
+        assert!(core_lib.contains("pub type ClassifyVideoStreamSession = ZirVideoStream;"));
+        assert!(model_rs.contains("pub fn forward(&self, x: Tensor<5>) -> Tensor<2>"));
+        assert!(py.contains("struct ClassifyVideoStreamSession"));
+        assert!(py.contains("fn push_frame("));
+        assert!(!py.contains("use pyo3::types::PyBytes;"));
+        assert!(wasm.contains("pub struct WasmClassifyVideoStreamSession"));
+        assert!(wasm.contains("pub fn push_frame("));
+        assert!(c.contains("classify_video_stream_create"));
+        assert!(c.contains("classify_video_stream_push_frame"));
+        assert!(c.contains("classify_video_stream_reset"));
+        assert!(c.contains("classify_video_stream_buffered_frames"));
+        assert!(c.contains("classify_video_stream_free"));
+    }
+
+    #[test]
+    fn video_sample_frames_and_embed_pipeline_verifies_and_emits_f32_stream() {
+        let ws = emit_workspace_for_input(
+            VIDEO_EMBED_PIPE,
+            VIDEO_EMBED_MANIFEST,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        let gen = &ws.files["core/src/generated.rs"];
+        let py = &ws.files["bindings/python/src/lib.rs"];
+        let wasm = &ws.files["bindings/wasm/src/lib.rs"];
+        let c = &ws.files["bindings/c/src/lib.rs"];
+
+        assert!(gen.contains("pub const CLIP_FRAMES: usize = 8;"));
+        assert!(gen.contains("rt::sample_frames_thwc_u8(&r_0, 8, 4, height, width, 3)?"));
+        assert!(gen.contains("rt::l2_norm_1d(&r_8)?"));
+        assert!(gen.contains("rt::sanitize_finite_vec(r_9, 10)?"));
+        assert!(gen.contains("rt::FrameRingBuffer::new(8, 3, frame_stride)?"));
+        assert!(py.contains("struct EmbedVideoStreamSession"));
+        assert!(py.contains("-> PyResult<Option<Vec<f32>>>"));
+        assert!(wasm.contains("pub struct WasmEmbedVideoStreamSession"));
+        assert!(wasm.contains("-> Result<Vec<f32>, JsValue>"));
+        assert!(!wasm.contains("JsPrediction"));
+        assert!(c.contains("embed_video_stream_push_frame"));
+        assert!(c.contains("out_buf: *mut f32"));
+    }
+
+    #[test]
+    fn video_sample_frames_preserves_taint_and_rejects_invalid_args() {
+        let unsanitized = VIDEO_EMBED_PIPE
+            .replace("    clean = sanitize(emb, policy=\"finite_vec(dim=10)\")\n", "")
+            .replace("    return clean", "    return emb");
+        assert_eq!(
+            verify_input(&unsanitized, VIDEO_EMBED_MANIFEST, true)
+                .unwrap_err()
+                .code,
+            "E_TAINT_LEAK"
+        );
+
+        let bad_zero = VIDEO_EMBED_PIPE.replace("count=4", "count=0");
+        assert_eq!(
+            verify_input(&bad_zero, VIDEO_EMBED_MANIFEST, true)
+                .unwrap_err()
+                .code,
+            "E_BAD_ARG"
+        );
+    }
+
+    #[test]
+    fn video_ntchw_layout_path_verifies_and_emits_rank5() {
+        let ntchw_manifest = VIDEO_MANIFEST.replace(
+            "f32[1,3,4,32,32]:NCTHW:RGB:",
+            "f32[1,4,3,32,32]:NTCHW:RGB:",
+        );
+        let ntchw_zir = VIDEO_ZIR.replace("THWC->CTHW", "THWC->TCHW");
+        let rs = emit_rust_source(&ntchw_zir, &ntchw_manifest).unwrap();
+        assert!(rs.contains("rt::perm_thwc_to_tchw(&r_3, 4, 32, 32, 3)?"));
+        assert!(rs.contains("Tensor::<5>::from_data(TensorData::new(r_4, [1, 4, 3, 32, 32]), &self.device)"));
+    }
+
+    #[test]
+    fn video_pure_kernel_ring_buffer_and_sampling_invariants_hold() {
+        use crate::kernels::{
+            checked_cthw_index, checked_tchw_index, checked_thwc_index,
+            ring_buffer_chronological_slot, ring_buffer_step, sample_frame_source_index,
+            transition_unsq_axis0,
+        };
+        use crate::types::Layout;
+
+        assert_eq!(ring_buffer_step(4, 2, 0, 0, 0), Some((1, 1, 1, false)));
+        assert_eq!(ring_buffer_step(4, 2, 1, 1, 1), Some((1, 1, 0, false)));
+        assert_eq!(ring_buffer_step(4, 2, 3, 3, 0), Some((0, 4, 1, true)));
+        assert_eq!(ring_buffer_chronological_slot(2, 4, 0), Some(2));
+        assert_eq!(ring_buffer_chronological_slot(2, 4, 3), Some(1));
+        assert_eq!(ring_buffer_step(0, 1, 0, 0, 0), None);
+
+        let idxs: Vec<usize> = (0..4)
+            .map(|i| sample_frame_source_index(i, 8, 4).unwrap())
+            .collect();
+        assert_eq!(idxs, vec![0, 2, 4, 7]);
+        assert_eq!(sample_frame_source_index(0, 8, 1), Some(0));
+        assert_eq!(sample_frame_source_index(0, 8, 0), None);
+
+        assert!(checked_thwc_index(3, 31, 31, 2, 4, 32, 32, 3).is_some());
+        assert!(checked_cthw_index(2, 3, 31, 31, 3, 4, 32, 32).is_some());
+        assert!(checked_tchw_index(3, 2, 31, 31, 4, 3, 32, 32).is_some());
+        assert_eq!(transition_unsq_axis0(Layout::Cthw), Some(Layout::Ncthw));
+        assert_eq!(transition_unsq_axis0(Layout::Tchw), Some(Layout::Ntchw));
+        assert_eq!(transition_unsq_axis0(Layout::Ncthw), None);
+    }
+
+    #[test]
+    fn video_checked_in_generated_snapshots_match_emit_rs_byte_for_byte() {
+        let single_expected = include_str!("../integration/burn-parity/src/generated.rs");
+        let single_actual = emit_rust_for_input(VALID_PIPE, HOST_MANIFEST, true).unwrap();
+        assert_eq!(single_actual, single_expected);
+
+        let b4_expected = include_str!("../integration/burn-parity/src/generated_batch4.rs");
+        let b4_actual = emit_rust_for_input(BATCH4_PIPE, BATCH4_MANIFEST, true).unwrap();
+        assert_eq!(b4_actual, b4_expected);
+
+        let vid_expected = include_str!("../integration/burn-parity/src/generated_video.rs");
+        let vid_actual = emit_rust_for_input(VIDEO_PIPE, VIDEO_MANIFEST, true).unwrap();
+        assert_eq!(vid_actual, vid_expected);
     }
 }

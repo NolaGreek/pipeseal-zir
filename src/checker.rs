@@ -1,5 +1,5 @@
 use crate::ir::{Op, Program};
-use crate::kernels::{transition_batch_softmax, transition_grayscale, transition_l2_norm, transition_swap_channels, DomainTag};
+use crate::kernels::{transition_batch_softmax, transition_grayscale, transition_l2_norm, transition_swap_channels, transition_unsq_axis0, DomainTag};
 use crate::manifest::{CapKind, CapSpec, HostManifest, RequireTaint};
 use crate::types::{Color, DType, Diagnostic, Dim, Domain, Layout, Taint, TensorType, ValueType};
 use std::collections::BTreeMap;
@@ -228,7 +228,7 @@ pub fn check_program(
                     Layout::Hwc if t.shape.len() == 3 => {
                         vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()]
                     }
-                    Layout::Nhwc if t.shape.len() == 4 => {
+                    Layout::Nhwc | Layout::Thwc if t.shape.len() == 4 => {
                         match t.shape[0] {
                             Dim::Fixed(n) if n > 0 => vec![
                                 Dim::Fixed(n),
@@ -240,7 +240,7 @@ pub fn check_program(
                                 return Err(Diagnostic::new(
                                     "E_BAD_ARG",
                                     line,
-                                    "@resize on NHWC requires a static batch dimension N > 0",
+                                    "@resize on NHWC/THWC requires a static leading dimension > 0",
                                 ))
                             }
                         }
@@ -250,7 +250,7 @@ pub fn check_program(
                             "E_TYPE_MISMATCH",
                             line,
                             format!(
-                                "@resize(pil12) requires u8 HWC or NHWC (RGB|BGR|Gray):U255, got {}",
+                                "@resize(pil12) requires u8 HWC, NHWC, or THWC (RGB|BGR|Gray):U255, got {}",
                                 t
                             ),
                         ))
@@ -312,12 +312,12 @@ pub fn check_program(
                 );
                 let (h_ax, w_ax) = match t.layout {
                     Layout::Hwc if t.shape.len() == 3 => (0, 1),
-                    Layout::Nhwc if t.shape.len() == 4 => {
+                    Layout::Nhwc | Layout::Thwc if t.shape.len() == 4 => {
                         if !matches!(t.shape[0], Dim::Fixed(n) if n > 0) {
                             return Err(Diagnostic::new(
                                 "E_BAD_ARG",
                                 line,
-                                "@center_crop on NHWC requires a static batch dimension N > 0",
+                                "@center_crop on NHWC/THWC requires a static leading dimension > 0",
                             ));
                         }
                         (1, 2)
@@ -409,12 +409,12 @@ pub fn check_program(
                 }
                 let (h_ax, w_ax) = match t.layout {
                     Layout::Hwc if t.shape.len() == 3 => (0, 1),
-                    Layout::Nhwc if t.shape.len() == 4 => {
+                    Layout::Nhwc | Layout::Thwc if t.shape.len() == 4 => {
                         if !matches!(t.shape[0], Dim::Fixed(n) if n > 0) {
                             return Err(Diagnostic::new(
                                 "E_BAD_ARG",
                                 line,
-                                "@pad on NHWC requires a static batch dimension N > 0",
+                                "@pad on NHWC/THWC requires a static leading dimension > 0",
                             ));
                         }
                         (1, 2)
@@ -503,7 +503,7 @@ pub fn check_program(
                 }
                 let valid_layout = match t.layout {
                     Layout::Hwc | Layout::Chw => t.shape.len() == 3,
-                    Layout::Nhwc | Layout::Nchw => {
+                    Layout::Nhwc | Layout::Nchw | Layout::Thwc | Layout::Tchw => {
                         t.shape.len() == 4 && matches!(t.shape[0], Dim::Fixed(n) if n > 0)
                     }
                     _ => false,
@@ -561,7 +561,7 @@ pub fn check_program(
                 let t = expect_tensor(src, prev, "@swap_channels", line)?;
                 let valid_layout = match t.layout {
                     Layout::Hwc | Layout::Chw => t.shape.len() == 3,
-                    Layout::Nhwc | Layout::Nchw => {
+                    Layout::Nhwc | Layout::Nchw | Layout::Thwc | Layout::Tchw => {
                         t.shape.len() == 4 && matches!(t.shape[0], Dim::Fixed(n) if n > 0)
                     }
                     _ => false,
@@ -621,6 +621,64 @@ pub fn check_program(
                 steps.push(CheckedStep {
                     line,
                     label: format!("{} = @swap_channels {} {}->{}", dst, src, from, to),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::SampleFrames { src, count } => {
+                if *count == 0 {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        "@sample_frames count must be greater than 0",
+                    ));
+                }
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@sample_frames", line)?;
+                let valid_dtype_domain = matches!(
+                    (t.dtype, &t.domain),
+                    (DType::U8, Domain::U255)
+                        | (DType::F32, Domain::Unit)
+                        | (DType::F32, Domain::Norm { .. })
+                );
+                if t.layout != Layout::Thwc
+                    || t.shape.len() != 4
+                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
+                    || !valid_dtype_domain
+                {
+                    return Err(Diagnostic::new(
+                        "E_TYPE_MISMATCH",
+                        line,
+                        format!(
+                            "@sample_frames requires THWC (RGB|BGR|Gray) tensor in u8:U255 or f32:(Unit|Norm), got {}",
+                            t
+                        ),
+                    ));
+                }
+                if !matches!(t.shape[0], Dim::Fixed(t_in) if t_in > 0) {
+                    return Err(Diagnostic::new(
+                        "E_BAD_ARG",
+                        line,
+                        "@sample_frames requires static input frame count T_in > 0",
+                    ));
+                }
+                let mut next = t.clone();
+                next.shape[0] = Dim::Fixed(*count);
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @sample_frames {} {}", dst, src, count),
                     ty: out_ty.clone(),
                     taint,
                 });
@@ -766,6 +824,30 @@ pub fn check_program(
                         t.shape[3].clone(),
                         t.shape[1].clone(),
                     ],
+                    (Layout::Thwc, Layout::Cthw) if t.shape.len() == 4 => vec![
+                        t.shape[3].clone(),
+                        t.shape[0].clone(),
+                        t.shape[1].clone(),
+                        t.shape[2].clone(),
+                    ],
+                    (Layout::Cthw, Layout::Thwc) if t.shape.len() == 4 => vec![
+                        t.shape[1].clone(),
+                        t.shape[2].clone(),
+                        t.shape[3].clone(),
+                        t.shape[0].clone(),
+                    ],
+                    (Layout::Thwc, Layout::Tchw) if t.shape.len() == 4 => vec![
+                        t.shape[0].clone(),
+                        t.shape[3].clone(),
+                        t.shape[1].clone(),
+                        t.shape[2].clone(),
+                    ],
+                    (Layout::Tchw, Layout::Thwc) if t.shape.len() == 4 => vec![
+                        t.shape[0].clone(),
+                        t.shape[2].clone(),
+                        t.shape[3].clone(),
+                        t.shape[1].clone(),
+                    ],
                     _ => {
                         return Err(Diagnostic::new(
                             "E_LAYOUT_MISMATCH",
@@ -806,17 +888,20 @@ pub fn check_program(
                         format!("@unsq axis {} out of bounds for rank {}", axis, t.shape.len()),
                     ));
                 }
-                let new_layout = match (t.layout, *axis) {
-                    (Layout::Chw, 0) => Layout::Nchw,
-                    (Layout::Hwc, 0) => Layout::Nhwc,
-                    (Layout::C, 0) => Layout::Nc,
-                    _ => {
-                        return Err(Diagnostic::new(
+                let new_layout = if *axis == 0 {
+                    transition_unsq_axis0(t.layout).ok_or_else(|| {
+                        Diagnostic::new(
                             "E_LAYOUT_MISMATCH",
                             line,
                             format!("unsupported @unsq on layout {} at axis {}", t.layout, axis),
-                        ))
-                    }
+                        )
+                    })?
+                } else {
+                    return Err(Diagnostic::new(
+                        "E_LAYOUT_MISMATCH",
+                        line,
+                        format!("unsupported @unsq on layout {} at axis {}", t.layout, axis),
+                    ));
                 };
                 let mut next = t.clone();
                 next.shape.insert(*axis, Dim::Fixed(1));

@@ -1,5 +1,5 @@
 use crate::checker::CheckedProgram;
-use crate::codegen::{classify_sink_output, emit_rust, OutputKind};
+use crate::codegen::{classify_sink_output, classify_video_input, emit_rust, OutputKind};
 use crate::ir::Program;
 use crate::manifest::{CapSpec, HostManifest};
 use crate::types::{Diagnostic, Dim, ValueType};
@@ -38,7 +38,7 @@ members = ["core", "bindings/python", "bindings/wasm", "bindings/c"]
 fn emit_core_cargo() -> String {
     r#"[package]
 name = "pipeline-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [dependencies]
@@ -116,8 +116,15 @@ impl Model {{
     ))
 }
 
-fn emit_core_lib(pipeline_name: &str, model_stem: Option<&str>, out_kind: OutputKind) -> String {
-    let session = format!("{}Session", to_pascal(pipeline_name));
+fn emit_core_lib(
+    pipeline_name: &str,
+    model_stem: Option<&str>,
+    out_kind: OutputKind,
+    is_video: bool,
+) -> String {
+    let pascal = to_pascal(pipeline_name);
+    let session = format!("{}Session", pascal);
+    let stream_session = format!("{}StreamSession", pascal);
     let models_decl = if model_stem.is_some() {
         "#[allow(warnings)]\npub mod models;\n"
     } else {
@@ -127,6 +134,15 @@ fn emit_core_lib(pipeline_name: &str, model_stem: Option<&str>, out_kind: Output
         "f32"
     } else {
         "Prediction"
+    };
+    let generated_exports = if is_video {
+        format!(
+            "pub use generated::{{ZirPipeline, ZirVideoStream}};\npub use rt::{{PipelineError, Prediction}};\n\npub type {session} = ZirPipeline;\npub type {stream_session} = ZirVideoStream;"
+        )
+    } else {
+        format!(
+            "pub use generated::ZirPipeline;\npub use rt::{{PipelineError, Prediction}};\n\npub type {session} = ZirPipeline;"
+        )
     };
     format!(
         r#"#![no_std]
@@ -138,10 +154,7 @@ pub mod model;
 pub mod rt;
 
 use alloc::vec::Vec;
-pub use generated::ZirPipeline;
-pub use rt::{{PipelineError, Prediction}};
-
-pub type {session} = ZirPipeline;
+{generated_exports}
 
 pub fn {pipeline_name}(
     rgb_u8: &[u8],
@@ -158,7 +171,7 @@ pub fn {pipeline_name}(
 fn emit_python_cargo() -> String {
     r#"[package]
 name = "pipeline-python"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -172,8 +185,10 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
     .to_string()
 }
 
-fn emit_python_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
-    let session = format!("{}Session", to_pascal(pipeline_name));
+fn emit_python_binding(pipeline_name: &str, out_kind: OutputKind, is_video: bool) -> String {
+    let pascal = to_pascal(pipeline_name);
+    let session = format!("{}Session", pascal);
+    let stream_session = format!("{}StreamSession", pascal);
     let is_embed = out_kind.is_embedding();
     let is_batch = out_kind.is_static_batch();
 
@@ -188,13 +203,14 @@ fn emit_python_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
         "Ok(out.into_iter().map(|p| (p.class_id, p.score)).collect())"
     };
 
-    let pybytes_use = if !is_batch {
+    let emit_het_batch = !is_batch && !is_video;
+    let pybytes_use = if emit_het_batch {
         "    use pyo3::types::PyBytes;\n"
     } else {
         ""
     };
 
-    let run_batch_method = if !is_batch {
+    let run_batch_method = if emit_het_batch {
         let map_batch = if is_embed {
             "Ok(batch_out)"
         } else {
@@ -216,6 +232,60 @@ fn emit_python_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
                 .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
             {map_batch}
         }}
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    let stream_class = if is_video {
+        let map_opt = if is_embed {
+            "Ok(opt)"
+        } else {
+            "Ok(opt.map(|out| out.into_iter().map(|p| (p.class_id, p.score)).collect()))"
+        };
+        format!(
+            r#"
+    #[pyclass(unsendable)]
+    struct {stream_session} {{
+        inner: pipeline_core::{stream_session},
+    }}
+
+    #[pymethods]
+    impl {stream_session} {{
+        #[new]
+        #[pyo3(signature = (model_bytes, frame_stride = 1))]
+        fn new(model_bytes: &[u8], frame_stride: usize) -> PyResult<Self> {{
+            let inner = pipeline_core::{stream_session}::from_weights(model_bytes, frame_stride)
+                .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
+            Ok(Self {{ inner }})
+        }}
+
+        fn push_frame(
+            &mut self,
+            pixels: &[u8],
+            height: usize,
+            width: usize,
+        ) -> PyResult<Option<{py_ret}>> {{
+            let opt = self
+                .inner
+                .push_frame(pixels, height, width)
+                .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
+            {map_opt}
+        }}
+
+        fn reset(&mut self) {{
+            self.inner.reset();
+        }}
+
+        fn buffered_frames(&self) -> usize {{
+            self.inner.buffered_frames()
+        }}
+
+        fn is_ready(&self) -> bool {{
+            self.inner.is_ready()
+        }}
+    }}
 "#
         )
     } else {
@@ -252,7 +322,7 @@ mod pipeline {{
             {map_out}
         }}
 {run_batch_method}    }}
-
+{stream_class}
     #[pyfunction]
     fn {pipeline_name}(
         pixels: &[u8],
@@ -272,7 +342,7 @@ mod pipeline {{
 fn emit_wasm_cargo() -> String {
     r#"[package]
 name = "pipeline-wasm"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -296,8 +366,10 @@ wasm-opt = [
     .to_string()
 }
 
-fn emit_wasm_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
-    let session = format!("{}Session", to_pascal(pipeline_name));
+fn emit_wasm_binding(pipeline_name: &str, out_kind: OutputKind, is_video: bool) -> String {
+    let pascal = to_pascal(pipeline_name);
+    let session = format!("{}Session", pascal);
+    let stream_session = format!("{}StreamSession", pascal);
     let is_embed = out_kind.is_embedding();
     let is_batch = out_kind.is_static_batch();
 
@@ -324,7 +396,7 @@ pub struct JsPrediction {
         "Ok(out.into_iter().map(|p| JsPrediction { class_id: p.class_id, score: p.score }).collect())"
     };
 
-    let run_batch_method = if !is_batch {
+    let run_batch_method = if !is_batch && !is_video {
         let map_flat = if is_embed {
             "Ok(batch_out.into_iter().flatten().collect())"
         } else {
@@ -370,6 +442,64 @@ pub struct JsPrediction {
         String::new()
     };
 
+    let stream_struct = if is_video {
+        let map_some = if is_embed {
+            "Ok(out)"
+        } else {
+            "Ok(out.into_iter().map(|p| JsPrediction { class_id: p.class_id, score: p.score }).collect())"
+        };
+        format!(
+            r#"
+#[wasm_bindgen]
+pub struct Wasm{stream_session} {{
+    inner: pipeline_core::{stream_session},
+}}
+
+#[wasm_bindgen]
+impl Wasm{stream_session} {{
+    #[wasm_bindgen(constructor)]
+    pub fn new(model_bytes: &[u8], frame_stride: usize) -> Result<Wasm{stream_session}, JsValue> {{
+        let inner = pipeline_core::{stream_session}::from_weights(model_bytes, frame_stride)
+            .map_err(|e| JsValue::from_str(&format!("pipeline error: {{}}", e)))?;
+        Ok(Self {{ inner }})
+    }}
+
+    /// Pushes one decoded frame. Returns an empty array when warming up or skipped by stride;
+    /// inspect `is_ready()` and `buffered_frames()` to track ring-buffer fill state.
+    pub fn push_frame(
+        &mut self,
+        pixels: &[u8],
+        height: usize,
+        width: usize,
+    ) -> Result<{js_ret}, JsValue> {{
+        match self
+            .inner
+            .push_frame(pixels, height, width)
+            .map_err(|e| JsValue::from_str(&format!("pipeline error: {{}}", e)))?
+        {{
+            Some(out) => {map_some},
+            None => Ok(Vec::new()),
+        }}
+    }}
+
+    pub fn reset(&mut self) {{
+        self.inner.reset();
+    }}
+
+    pub fn buffered_frames(&self) -> usize {{
+        self.inner.buffered_frames()
+    }}
+
+    pub fn is_ready(&self) -> bool {{
+        self.inner.is_ready()
+    }}
+}}
+"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"use wasm_bindgen::prelude::*;
 {js_pred_decl}
@@ -395,7 +525,7 @@ impl Wasm{session} {{
         {map_out}
     }}
 {run_batch_method}}}
-
+{stream_struct}
 #[wasm_bindgen]
 pub fn {pipeline_name}(
     pixels: &[u8],
@@ -414,7 +544,7 @@ pub fn {pipeline_name}(
 fn emit_c_cargo() -> String {
     r#"[package]
 name = "pipeline-c"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -426,18 +556,21 @@ pipeline-core = { path = "../../core" }
     .to_string()
 }
 
-fn emit_c_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
-    let session = format!("{}Session", to_pascal(pipeline_name));
+fn emit_c_binding(pipeline_name: &str, out_kind: OutputKind, is_video: bool) -> String {
+    let pascal = to_pascal(pipeline_name);
+    let session = format!("{}Session", pascal);
+    let stream_session = format!("{}StreamSession", pascal);
     let is_embed = out_kind.is_embedding();
     let is_batch = out_kind.is_static_batch();
     let out_ty = if is_embed { "f32" } else { "Prediction" };
-    let core_use = if is_embed {
-        format!("use pipeline_core::{session};")
-    } else {
-        format!("use pipeline_core::{{Prediction, {session}}};")
+    let core_use = match (is_embed, is_video) {
+        (true, true) => format!("use pipeline_core::{{{session}, {stream_session}}};"),
+        (true, false) => format!("use pipeline_core::{session};"),
+        (false, true) => format!("use pipeline_core::{{Prediction, {session}, {stream_session}}};"),
+        (false, false) => format!("use pipeline_core::{{Prediction, {session}}};"),
     };
 
-    let run_batch_fn = if !is_batch {
+    let run_batch_fn = if !is_batch && !is_video {
         format!(
             r#"
 #[no_mangle]
@@ -498,6 +631,94 @@ pub unsafe extern "C" fn {pipeline_name}_session_run_batch(
         String::new()
     };
 
+    let stream_fns = if is_video {
+        format!(
+            r#"
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_stream_create(
+    model_bytes: *const u8,
+    model_len: usize,
+    frame_stride: usize,
+) -> *mut {stream_session} {{
+    if model_bytes.is_null() || frame_stride == 0 {{
+        return core::ptr::null_mut();
+    }}
+    let res = catch_unwind(AssertUnwindSafe(|| {{
+        let mb = slice::from_raw_parts(model_bytes, model_len);
+        match {stream_session}::from_weights(mb, frame_stride) {{
+            Ok(stream) => Box::into_raw(Box::new(stream)),
+            Err(_) => core::ptr::null_mut(),
+        }}
+    }}));
+    res.unwrap_or(core::ptr::null_mut())
+}}
+
+/// Returns `0` when warming up or skipped by stride, `> 0` (items written) when inference
+/// fires, and `< 0` on error (`-1` invalid pointer, `-2` pipeline error, `-3` caught panic).
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_stream_push_frame(
+    stream: *mut {stream_session},
+    pixels: *const u8,
+    pixels_len: usize,
+    height: usize,
+    width: usize,
+    out_buf: *mut {out_ty},
+    out_cap: usize,
+) -> isize {{
+    if stream.is_null() || pixels.is_null() || out_buf.is_null() {{
+        return -1;
+    }}
+    let res = catch_unwind(AssertUnwindSafe(|| {{
+        let st = &mut *stream;
+        let px = slice::from_raw_parts(pixels, pixels_len);
+        match st.push_frame(px, height, width) {{
+            Ok(Some(items)) => {{
+                let n = items.len().min(out_cap);
+                for (i, item) in items.into_iter().take(n).enumerate() {{
+                    *out_buf.add(i) = item;
+                }}
+                n as isize
+            }}
+            Ok(None) => 0,
+            Err(_) => -2,
+        }}
+    }}));
+    res.unwrap_or(-3)
+}}
+
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_stream_reset(stream: *mut {stream_session}) {{
+    if !stream.is_null() {{
+        let _ = catch_unwind(AssertUnwindSafe(|| {{
+            (*stream).reset();
+        }}));
+    }}
+}}
+
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_stream_buffered_frames(
+    stream: *const {stream_session},
+) -> usize {{
+    if stream.is_null() {{
+        return 0;
+    }}
+    catch_unwind(AssertUnwindSafe(|| (*stream).buffered_frames())).unwrap_or(0)
+}}
+
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_stream_free(stream: *mut {stream_session}) {{
+    if !stream.is_null() {{
+        let _ = catch_unwind(AssertUnwindSafe(|| {{
+            drop(Box::from_raw(stream));
+        }}));
+    }}
+}}
+"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"use core::slice;
 {core_use}
@@ -550,7 +771,7 @@ pub unsafe extern "C" fn {pipeline_name}_session_run(
     }}));
     res.unwrap_or(-3)
 }}
-{run_batch_fn}
+{run_batch_fn}{stream_fns}
 #[no_mangle]
 pub unsafe extern "C" fn {pipeline_name}_session_free(session: *mut {session}) {{
     if !session.is_null() {{
@@ -618,6 +839,7 @@ pub fn emit_workspace(
     }
 
     let out_kind = classify_sink_output(prog, manifest)?;
+    let is_video = classify_video_input(prog, manifest).is_some();
     let generated_rs = emit_rust(prog, manifest, checked)?;
     let model_rs = emit_core_model(prog, manifest, model_stem)?;
 
@@ -626,7 +848,7 @@ pub fn emit_workspace(
     files.insert("core/Cargo.toml".to_string(), emit_core_cargo());
     files.insert(
         "core/src/lib.rs".to_string(),
-        emit_core_lib(pipeline_name, model_stem, out_kind),
+        emit_core_lib(pipeline_name, model_stem, out_kind, is_video),
     );
     files.insert("core/src/model.rs".to_string(), model_rs);
     files.insert("core/src/rt.rs".to_string(), UNIFIED_RT_RS.to_string());
@@ -638,19 +860,19 @@ pub fn emit_workspace(
     );
     files.insert(
         "bindings/python/src/lib.rs".to_string(),
-        emit_python_binding(pipeline_name, out_kind),
+        emit_python_binding(pipeline_name, out_kind, is_video),
     );
 
     files.insert("bindings/wasm/Cargo.toml".to_string(), emit_wasm_cargo());
     files.insert(
         "bindings/wasm/src/lib.rs".to_string(),
-        emit_wasm_binding(pipeline_name, out_kind),
+        emit_wasm_binding(pipeline_name, out_kind, is_video),
     );
 
     files.insert("bindings/c/Cargo.toml".to_string(), emit_c_cargo());
     files.insert(
         "bindings/c/src/lib.rs".to_string(),
-        emit_c_binding(pipeline_name, out_kind),
+        emit_c_binding(pipeline_name, out_kind, is_video),
     );
 
     Ok(Workspace { files })

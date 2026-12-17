@@ -1,0 +1,23 @@
+# 8-frame clip uniformly sampled to 4 frames -> 3D CNN -> L2-normalized embedding
+model video_cnn3d = onnx("fixtures/video_cnn3d.onnx"):
+    input:  Tensor[f32, [1, 3, 4, 32, 32], layout=NCTHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 10], layout=NC, domain=Logits]
+
+pipeline embed_video(
+    clip: Tensor[u8, [8, H, W, 3], layout=THWC, color=RGB, domain=Range(0, 255)]
+) -> Tensor[f32, [10], layout=C, domain=Embed]:
+    sampled = sample_frames(clip, count=4)
+    resized = resize(sampled, height=32, width=32, profile=Pillow12Bilinear)
+    unit = scale_unit(resized)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    cthw = permute(norm, THWC -> CTHW)
+    ncthw = unsqueeze(cthw, axis=0)
+    logits = video_cnn3d(ncthw)
+    squeezed = squeeze(logits, axis=0)
+    emb = l2_norm(squeezed, axis=0)
+    clean = sanitize(emb, policy="finite_vec(dim=10)")
+    return clean

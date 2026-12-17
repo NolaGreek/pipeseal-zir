@@ -7,10 +7,12 @@ use crate::kernels::{
     checked_batch_image_byte_len, checked_batch_slice_range, transition_batch_softmax,
     transition_l2_norm, validate_finite_vec_batch_policy_params, validate_finite_vec_policy_params,
     validate_finite_vec_slice, validate_topk_batch_policy_params, validate_topk_bounds_batch_slice,
-    PRECISION_BITS,
+    checked_cthw_index, checked_tchw_index, checked_thwc_index,
+    ring_buffer_chronological_slot, ring_buffer_step, sample_frame_source_index,
+    transition_unsq_axis0, PRECISION_BITS,
 };
 use crate::manifest::RequireTaint;
-use crate::types::{Color, DType, Taint};
+use crate::types::{Color, DType, Layout, Taint};
 
 fn any_taint() -> Taint {
     if kani::any() {
@@ -333,7 +335,6 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
         }
     }
 
-    // Explicit overflow boundary checks
     assert_eq!(checked_add_dim(usize::MAX, 1), None);
     assert_eq!(checked_add_dim(10, 5), Some(15));
     assert_eq!(checked_pad_dims(usize::MAX, 1, 3, 1, 0, 0, 0), None);
@@ -342,8 +343,7 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
 
 /// EXHAUSTIVE PROOF 10 (`u8 x u8 x u8`): proves `rgb_to_gray_bt601_u8` and `bgr_to_gray_bt601_u8`
 /// never overflow `u32`, map every neutral gray `(v, v, v)` identically to `v`, satisfy
-/// BGR/RGB symmetry, satisfy compositional channelwise monotonicity (decomposed to avoid
-/// redundant multi-multiplier SAT blowup), and match Pillow's exact halfway ties.
+/// BGR/RGB symmetry, satisfy compositional channelwise monotonicity, and match Pillow halfway ties.
 #[kani::proof]
 fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let r: u8 = kani::any();
@@ -351,14 +351,10 @@ fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let b: u8 = kani::any();
     let v: u8 = kani::any();
 
-    // 1. Exhaustive panic/overflow-freedom and BGR <-> RGB symmetry across all 2^24 triples
     let gray = rgb_to_gray_bt601_u8(r, g, b);
     assert_eq!(bgr_to_gray_bt601_u8(b, g, r), gray);
-
-    // 2. Exhaustive neutral-gray identity across all 256 levels (19595 + 38470 + 7471 = 65536)
     assert_eq!(rgb_to_gray_bt601_u8(v, v, v), v);
 
-    // 3. Exhaustive compositional monotonicity (per-weight term monotonicity + shift monotonicity)
     let lo: u8 = kani::any();
     let hi: u8 = kani::any();
     if lo <= hi {
@@ -375,7 +371,6 @@ fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     kani::assume(acc1 <= acc2 && acc2 <= 255 * 65536 + 32768);
     assert!(((acc1 >> 16) as u8) <= ((acc2 >> 16) as u8));
 
-    // 4. Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
     assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
     assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
     assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
@@ -494,7 +489,6 @@ fn proof_validate_topk_bounds_batch_soundness() {
         validate_topk_batch_policy_params(pn, pk, pclasses),
         pn > 0 && pk > 0 && pclasses > 0 && pk <= pclasses
     );
-    // Explicit overflow boundary checks
     assert!(!validate_topk_batch_policy_params(usize::MAX, 2, 1000));
     assert!(!validate_topk_batch_policy_params(0, 5, 1000));
 
@@ -543,7 +537,6 @@ fn proof_validate_finite_vec_sanitizer_soundness() {
         validate_finite_vec_batch_policy_params(pn, pdim),
         pn > 0 && pdim > 0
     );
-    // Explicit overflow boundary checks
     assert!(!validate_finite_vec_batch_policy_params(usize::MAX, 2));
     assert!(!validate_finite_vec_policy_params(0));
 
@@ -608,4 +601,189 @@ fn proof_embed_and_batch_domain_transitions_soundness() {
     }
     // Single-item NC (N=1) still requires @sq 0 before @softmax
     assert_eq!(transition_batch_softmax(DType::F32, DomainTag::Logits, 2, 1, 1), None);
+}
+
+fn any_layout() -> Layout {
+    let tag: u8 = kani::any();
+    kani::assume(tag < 11);
+    match tag {
+        0 => Layout::Hwc,
+        1 => Layout::Chw,
+        2 => Layout::Nhwc,
+        3 => Layout::Nchw,
+        4 => Layout::Thwc,
+        5 => Layout::Cthw,
+        6 => Layout::Tchw,
+        7 => Layout::Ncthw,
+        8 => Layout::Ntchw,
+        9 => Layout::Nc,
+        _ => Layout::C,
+    }
+}
+
+/// INDUCTIVE + BOUNDARY PROOF 16: proves `ring_buffer_step` preserves `write_pos < cap`,
+/// `stored <= cap`, and `stride_phase < frame_stride` without integer overflow across arbitrary
+/// states, only emits when accepted and full, and proves `ring_buffer_chronological_slot`
+/// maps `0..cap` bijectively onto `0..cap` starting at `write_pos` (oldest frame).
+#[kani::proof]
+fn proof_ring_buffer_step_and_chronological_wraparound() {
+    let cap: usize = kani::any();
+    let stride: usize = kani::any();
+    let write_pos: usize = kani::any();
+    let stored: usize = kani::any();
+    let phase: usize = kani::any();
+    kani::assume(cap <= 16 && stride <= 8 && write_pos <= 16 && stored <= 17 && phase <= 8);
+
+    match ring_buffer_step(cap, stride, write_pos, stored, phase) {
+        Some((next_wp, next_stored, next_phase, emit)) => {
+            assert!(cap > 0 && stride > 0);
+            assert!(write_pos < cap && stored <= cap && phase < stride);
+            assert!(next_wp < cap);
+            assert!(next_stored <= cap);
+            assert!(next_phase < stride);
+            if phase == 0 {
+                assert_eq!(next_wp, (write_pos + 1) % cap);
+                assert_eq!(next_stored, if stored < cap { stored + 1 } else { cap });
+                assert_eq!(emit, next_stored == cap);
+            } else {
+                assert_eq!(next_wp, write_pos);
+                assert_eq!(next_stored, stored);
+                assert!(!emit);
+            }
+
+            // Chronological slot bounds and injectivity on distinct indices
+            let i1: usize = kani::any();
+            let i2: usize = kani::any();
+            kani::assume(i1 < cap && i2 < cap);
+            let s1 = ring_buffer_chronological_slot(next_wp, cap, i1).unwrap();
+            let s2 = ring_buffer_chronological_slot(next_wp, cap, i2).unwrap();
+            assert!(s1 < cap && s2 < cap);
+            assert_eq!(s1 == s2, i1 == i2);
+            if i1 == 0 {
+                assert_eq!(s1, next_wp);
+            }
+        }
+        None => {
+            assert!(cap == 0 || stride == 0 || write_pos >= cap || stored > cap || phase >= stride);
+        }
+    }
+
+    // Explicit invalid / boundary checks
+    assert_eq!(ring_buffer_step(0, 1, 0, 0, 0), None);
+    assert_eq!(ring_buffer_step(4, 0, 0, 0, 0), None);
+    assert_eq!(ring_buffer_chronological_slot(4, 4, 0), None);
+    assert_eq!(ring_buffer_chronological_slot(usize::MAX, usize::MAX, 1), None);
+}
+
+/// BOUNDED + BOUNDARY PROOF 17 (`t_in <= 16, t_out <= 16`): proves `sample_frame_source_index`
+/// always returns `0 <= idx < t_in`, is monotonically non-decreasing, hits exact endpoints
+/// `0` and `t_in - 1` when `t_out > 1`, is exact identity when `t_out == t_in`, and rejects zero/OOB.
+#[kani::proof]
+fn proof_sample_frames_index_bounds_and_monotonicity() {
+    let t_in: usize = kani::any();
+    let t_out: usize = kani::any();
+    let i: usize = kani::any();
+    kani::assume(t_in <= 16 && t_out <= 16 && i <= 17);
+
+    match sample_frame_source_index(i, t_in, t_out) {
+        Some(idx) => {
+            assert!(t_in > 0 && t_out > 0 && i < t_out);
+            assert!(idx < t_in);
+            if i == 0 {
+                assert_eq!(idx, 0);
+            }
+            if t_out > 1 && i + 1 == t_out {
+                assert_eq!(idx, t_in - 1);
+            }
+            if t_in == t_out {
+                assert_eq!(idx, i);
+            }
+            if i + 1 < t_out {
+                let next_idx = sample_frame_source_index(i + 1, t_in, t_out).unwrap();
+                assert!(idx <= next_idx);
+            }
+        }
+        None => {
+            assert!(t_in == 0 || t_out == 0 || i >= t_out);
+        }
+    }
+
+    assert_eq!(sample_frame_source_index(0, 0, 4), None);
+    assert_eq!(sample_frame_source_index(0, 4, 0), None);
+    assert_eq!(sample_frame_source_index(1, usize::MAX, 2), Some(usize::MAX - 1));
+    assert_eq!(sample_frame_source_index(2, usize::MAX, 4), None);
+}
+
+/// BOUNDED + BOUNDARY PROOF 18 (`T, H, W <= 8, C <= 4`): proves `checked_thwc_index`,
+/// `checked_cthw_index`, and `checked_tchw_index` never overflow, stay strictly within
+/// `T * H * W * C`, and are injective across distinct 4D coordinates.
+#[kani::proof]
+fn proof_checked_thwc_cthw_tchw_index_bijection_and_bounds() {
+    let frames: usize = kani::any();
+    let h: usize = kani::any();
+    let w: usize = kani::any();
+    let c: usize = kani::any();
+    kani::assume(frames >= 1 && frames <= 8 && h >= 1 && h <= 8 && w >= 1 && w <= 8 && c >= 1 && c <= 4);
+
+    let total = checked_batch_image_byte_len(frames, h, w, c).unwrap();
+    let t1: usize = kani::any();
+    let y1: usize = kani::any();
+    let x1: usize = kani::any();
+    let ch1: usize = kani::any();
+    kani::assume(t1 < frames && y1 < h && x1 < w && ch1 < c);
+
+    let thwc1 = checked_thwc_index(t1, y1, x1, ch1, frames, h, w, c).unwrap();
+    let cthw1 = checked_cthw_index(ch1, t1, y1, x1, c, frames, h, w).unwrap();
+    let tchw1 = checked_tchw_index(t1, ch1, y1, x1, frames, c, h, w).unwrap();
+    assert!(thwc1 < total && cthw1 < total && tchw1 < total);
+
+    let t2: usize = kani::any();
+    let y2: usize = kani::any();
+    let x2: usize = kani::any();
+    let ch2: usize = kani::any();
+    kani::assume(t2 < frames && y2 < h && x2 < w && ch2 < c);
+
+    let thwc2 = checked_thwc_index(t2, y2, x2, ch2, frames, h, w, c).unwrap();
+    let cthw2 = checked_cthw_index(ch2, t2, y2, x2, c, frames, h, w).unwrap();
+    let tchw2 = checked_tchw_index(t2, ch2, y2, x2, frames, c, h, w).unwrap();
+    let same = t1 == t2 && y1 == y2 && x1 == x2 && ch1 == ch2;
+    assert_eq!(thwc1 == thwc2, same);
+    assert_eq!(cthw1 == cthw2, same);
+    assert_eq!(tchw1 == tchw2, same);
+
+    // Explicit out-of-bounds & overflow guards
+    assert_eq!(checked_thwc_index(frames, 0, 0, 0, frames, h, w, c), None);
+    assert_eq!(checked_cthw_index(c, 0, 0, 0, c, frames, h, w), None);
+    assert_eq!(checked_tchw_index(0, c, 0, 0, frames, c, h, w), None);
+    assert_eq!(checked_cthw_index(0, 0, 0, 0, 3, usize::MAX, 2, 2), None);
+}
+
+/// EXHAUSTIVE PROOF 19: proves channel-axis invariants across all 11 layouts (including rank-4/5
+/// video layouts `THWC`, `CTHW`, `TCHW`, `NCTHW`, `NTCHW`) and axis-0 `@unsq` transitions.
+#[kani::proof]
+fn proof_video_layout_channel_axes_and_unsq_transitions() {
+    let layout = any_layout();
+    let ch_ax = layout.channel_axis();
+    assert!(ch_ax.is_some());
+
+    match transition_unsq_axis0(layout) {
+        Some(out_layout) => {
+            assert!(matches!(
+                (layout, out_layout),
+                (Layout::Chw, Layout::Nchw)
+                    | (Layout::Hwc, Layout::Nhwc)
+                    | (Layout::C, Layout::Nc)
+                    | (Layout::Cthw, Layout::Ncthw)
+                    | (Layout::Tchw, Layout::Ntchw)
+            ));
+            // Inserting batch axis 0 shifts every channel axis right by exactly +1!
+            assert_eq!(out_layout.channel_axis().unwrap(), ch_ax.unwrap() + 1);
+        }
+        None => {
+            assert!(!matches!(
+                layout,
+                Layout::Chw | Layout::Hwc | Layout::C | Layout::Cthw | Layout::Tchw
+            ));
+        }
+    }
 }

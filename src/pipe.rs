@@ -1270,6 +1270,27 @@ impl LowerCtx {
                         });
                         Ok(dst)
                     }
+                    "sample_frames" => {
+                        if args.is_empty() {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "sample_frames() expects (clip, count=N)",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let count = expr_to_usize(
+                            find_arg(args, 1, "count", "sample_frames", expr.line)?,
+                            "count",
+                        )?;
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::SampleFrames { src, count },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
                     "swap_channels" => {
                         if args.len() != 2 {
                             return Err(Diagnostic::new(

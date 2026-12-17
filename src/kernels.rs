@@ -1,5 +1,5 @@
 use crate::manifest::RequireTaint;
-use crate::types::{Color, DType, Domain, Taint};
+use crate::types::{Color, DType, Domain, Layout, Taint};
 
 /// Fixed-point fractional precision matching Pillow < 13.0 bilinear resampling (`32 - 8 - 2`).
 pub const PRECISION_BITS: i32 = 22;
@@ -411,5 +411,163 @@ pub fn transition_batch_softmax(
         Some((DType::F32, DomainTag::Probs))
     } else {
         None
+    }
+}
+
+/// Pure bounded `T`-frame ring-buffer step function with modular `stride_phase` in
+/// `0..frame_stride` (zero overflow on 24/7 streams).
+///
+/// Given valid `(capacity > 0, frame_stride > 0, write_pos < capacity, stored <= capacity,
+/// stride_phase < frame_stride)`, returns `Some((next_write_pos, next_stored, next_phase, should_emit))`.
+/// `should_emit` is `true` iff this frame was accepted (`stride_phase == 0`) and the buffer
+/// now holds `capacity` chronological frames.
+#[inline]
+pub fn ring_buffer_step(
+    capacity: usize,
+    frame_stride: usize,
+    write_pos: usize,
+    stored: usize,
+    stride_phase: usize,
+) -> Option<(usize, usize, usize, bool)> {
+    if capacity == 0
+        || frame_stride == 0
+        || write_pos >= capacity
+        || stored > capacity
+        || stride_phase >= frame_stride
+    {
+        return None;
+    }
+    let accept = stride_phase == 0;
+    let next_phase = if stride_phase + 1 == frame_stride {
+        0
+    } else {
+        stride_phase + 1
+    };
+    if !accept {
+        return Some((write_pos, stored, next_phase, false));
+    }
+    let next_write_pos = if write_pos + 1 == capacity {
+        0
+    } else {
+        write_pos + 1
+    };
+    let next_stored = if stored < capacity {
+        stored + 1
+    } else {
+        capacity
+    };
+    let should_emit = next_stored == capacity;
+    Some((next_write_pos, next_stored, next_phase, should_emit))
+}
+
+/// Pure chronological slot lookup for a full ring buffer of `capacity` frames whose next write
+/// slot is `write_pos` (so the oldest frame resides at `write_pos`).
+#[inline]
+pub fn ring_buffer_chronological_slot(
+    write_pos: usize,
+    capacity: usize,
+    chrono_idx: usize,
+) -> Option<usize> {
+    if capacity == 0 || write_pos >= capacity || chrono_idx >= capacity {
+        return None;
+    }
+    let sum = write_pos.checked_add(chrono_idx)?;
+    Some(if sum >= capacity { sum - capacity } else { sum })
+}
+
+/// Deterministic integer-floor uniform temporal frame sampling index:
+/// maps output position `i in 0..t_out` into source frame index `0..t_in`.
+/// Guarantees `src_idx = 0` when `t_out == 1`, exact endpoints `0` and `t_in - 1` when
+/// `t_out > 1`, monotonic non-decreasing order, and exact identity when `t_out == t_in`.
+#[inline]
+pub fn sample_frame_source_index(i: usize, t_in: usize, t_out: usize) -> Option<usize> {
+    if t_in == 0 || t_out == 0 || i >= t_out {
+        return None;
+    }
+    if t_out == 1 {
+        return Some(0);
+    }
+    let num = i.checked_mul(t_in - 1)?;
+    Some(num / (t_out - 1))
+}
+
+/// Overflow-safe 4D THWC flat index (`[T, H, W, C]`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn checked_thwc_index(
+    t: usize,
+    y: usize,
+    x: usize,
+    c: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Option<usize> {
+    if t >= frames || y >= height || x >= width || c >= channels {
+        return None;
+    }
+    let _total = checked_batch_image_byte_len(frames, height, width, channels)?;
+    let frame_stride = checked_image_byte_len(height, width, channels)?;
+    let in_frame = checked_hwc_index(y, x, c, height, width, channels)?;
+    t.checked_mul(frame_stride)?.checked_add(in_frame)
+}
+
+/// Overflow-safe 4D CTHW flat index (`[C, T, H, W]`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn checked_cthw_index(
+    c: usize,
+    t: usize,
+    y: usize,
+    x: usize,
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Option<usize> {
+    if c >= channels || t >= frames || y >= height || x >= width {
+        return None;
+    }
+    let _total = checked_batch_image_byte_len(frames, height, width, channels)?;
+    let plane = height.checked_mul(width)?;
+    let ch_stride = frames.checked_mul(plane)?;
+    let t_off = t.checked_mul(plane)?;
+    let px_off = y.checked_mul(width)?.checked_add(x)?;
+    c.checked_mul(ch_stride)?.checked_add(t_off)?.checked_add(px_off)
+}
+
+/// Overflow-safe 4D TCHW flat index (`[T, C, H, W]`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn checked_tchw_index(
+    t: usize,
+    c: usize,
+    y: usize,
+    x: usize,
+    frames: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Option<usize> {
+    if t >= frames || c >= channels || y >= height || x >= width {
+        return None;
+    }
+    let _total = checked_batch_image_byte_len(frames, height, width, channels)?;
+    let frame_stride = checked_image_byte_len(height, width, channels)?;
+    let in_frame = checked_chw_index(c, y, x, channels, height, width)?;
+    t.checked_mul(frame_stride)?.checked_add(in_frame)
+}
+
+/// Pure axis-0 `@unsq` layout transition shared by `checker.rs` and Kani proofs.
+#[inline]
+pub fn transition_unsq_axis0(layout: Layout) -> Option<Layout> {
+    match layout {
+        Layout::Chw => Some(Layout::Nchw),
+        Layout::Hwc => Some(Layout::Nhwc),
+        Layout::C => Some(Layout::Nc),
+        Layout::Cthw => Some(Layout::Ncthw),
+        Layout::Tchw => Some(Layout::Ntchw),
+        _ => None,
     }
 }
