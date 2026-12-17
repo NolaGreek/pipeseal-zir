@@ -986,6 +986,16 @@ pub fn emit_rust(
                             w_e
                         ));
                     }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_CODEGEN_UNSUPPORTED",
+                            line,
+                            format!(
+                                "v0.5.0 emit-rs does not lower @swap_channels on {}:{}",
+                                src_ty.layout, src_ty.dtype
+                            ),
+                        ));
+                    }
                 }
                 reg_dims.insert(dst.clone(), (h_e, w_e));
                 reg_types.insert(dst.clone(), step.ty.clone());
