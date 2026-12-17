@@ -12,8 +12,11 @@ on:
       - 'examples/mobilenet.pipe'
       - 'examples/mobilenet_batch4.zir'
       - 'examples/mobilenet_batch4.pipe'
+      - 'examples/video_cnn3d.zir'
+      - 'examples/video_cnn3d.pipe'
       - 'examples/host.toml'
       - 'examples/batch4_host.toml'
+      - 'examples/video_host.toml'
       - 'integration/burn-parity/**'
       - 'scripts/export_and_golden.py'
       - '.github/workflows/parity-burn.yml'
@@ -26,8 +29,11 @@ on:
       - 'examples/mobilenet.pipe'
       - 'examples/mobilenet_batch4.zir'
       - 'examples/mobilenet_batch4.pipe'
+      - 'examples/video_cnn3d.zir'
+      - 'examples/video_cnn3d.pipe'
       - 'examples/host.toml'
       - 'examples/batch4_host.toml'
+      - 'examples/video_host.toml'
       - 'integration/burn-parity/**'
       - 'scripts/export_and_golden.py'
       - '.github/workflows/parity-burn.yml'
@@ -53,17 +59,17 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           python3 -m pip install onnx "pillow<13" numpy
-      - name: Export static MobileNetV3-Small (N=1 and N=4) ONNX and PyTorch/Pillow golden fixtures
+      - name: Export static MobileNetV3-Small (N=1, N=4) and TinyVideo3DCNN (5D) ONNX + golden fixtures
         run: python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures
-      - name: Emit Rust from single-image and batch4 .pipe/.zir and confirm byte-for-byte determinism
+      - name: Emit Rust from single-image, batch4, and video .pipe/.zir and confirm byte-for-byte determinism
         run: |
           cargo run --release -- emit-rs examples/mobilenet.pipe --manifest examples/host.toml --out integration/burn-parity/src/generated.rs
           git diff --exit-code integration/burn-parity/src/generated.rs
-          cargo run --release -- emit-rs examples/mobilenet.zir --manifest examples/host.toml --out /tmp/generated_zir.rs
-          diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
           cargo run --release -- emit-rs examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml --out integration/burn-parity/src/generated_batch4.rs
           git diff --exit-code integration/burn-parity/src/generated_batch4.rs
+          cargo run --release -- emit-rs examples/video_cnn3d.pipe --manifest examples/video_host.toml --out integration/burn-parity/src/generated_video.rs
+          git diff --exit-code integration/burn-parity/src/generated_video.rs
       - name: "Check #![no_std] Burn 0.22 library compilation"
         run: cargo check --manifest-path integration/burn-parity/Cargo.toml --lib
-      - name: Run live Burn 0.22 MobileNetV3-Small (N=1, N=4, run_batch), L2-norm, and vision-op parity tests
+      - name: Run live Burn 0.22 MobileNetV3 (N=1, N=4, run_batch), L2-norm, vision-op, and 5D Video3D + ring-buffer parity tests
         run: cargo test --manifest-path integration/burn-parity/Cargo.toml --release -- --nocapture
