@@ -4,45 +4,36 @@
 [![Parity Burn 0.22](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/parity-burn.yml/badge.svg?branch=main)](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/parity-burn.yml)
 [![Kani Symbolic Proofs](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/kani.yml/badge.svg?branch=main)](https://github.com/NolaGreek/pipeseal-zir/actions/workflows/kani.yml)
 
-Zero-dependency Rust **library (`pipeseal_zir`) and CLI (`zir`)** unifying high-level **`.pipe` lowering**, capability-gated taint-tracked **tensor SSA IR (`.zir`)**, basic **vision preprocessing ops**, deterministic **4-target Burn 0.22 + PyO3 0.30 + C ABI + `wasm-bindgen` SIMD code generation**, and **11 Kani `0.68.0` symbolic proofs** (`#![forbid(unsafe_code)]`).
+Zero-dependency Rust **library (`pipeseal_zir`) and CLI (`zir`)** unifying high-level **`.pipe` lowering**, capability-gated taint-tracked **tensor SSA IR (`.zir`)**, basic **vision preprocessing ops**, **static fixed-batch (`N > 1`) & reusable-session heterogeneous `run_batch`**, **`@l2_norm` finite-vector embeddings**, deterministic **4-target Burn 0.22 + PyO3 0.30 + C ABI + `wasm-bindgen` SIMD code generation**, and **15 Kani `0.68.0` symbolic proofs** (`#![forbid(unsafe_code)]`).
 
-## Architecture (v0.4.1 — Unified Backend + Basic Vision Ops)
+## Architecture (v0.5.0 — Multi-Photo Batching + Embeddings)
 
-* **Single-Source-of-Truth `.pipe` -> `.zir` Lowering (`src/pipe.rs`, `src/ir.rs`, `src/types.rs`):**
-  * Lowers `.pipe` pipelines directly into `ir::Program` bound against a mandatory host-owned `--manifest <host.toml>` (default-deny), enforcing `Color::{Rgb, Bgr, Gray, None}` channel invariants (`RGB`/`BGR` = 3ch, `Gray` = 1ch).
-  * **Honest security boundary:** Never forges capabilities or synthesizes `@sanitize`. Pipelines targeting a `require_taint = "Clean"` sink must declare explicit `sanitize(expr, policy="...")` or fail closed with `E_TAINT_LEAK`.
-* **4 Basic Vision Ops Implemented Once Across `.zir`, `.pipe`, Checker, Codegen, and Unified `rt.rs`:**
-  * `@center_crop` / `center_crop(img, height=H, width=W)`: HWC `u8:U255` or `f32:(Unit|Norm)`, locked integer-floor offsets `top = (in_h - out_h) / 2`, `left = (in_w - out_w) / 2`, static bounds check on fixed dims + runtime check on symbolic dims.
-  * `@pad` / `pad(img, top=T, bottom=B, left=L, right=R, value=V)`: HWC `u8:U255` constant fill (`0..=255`), compile-time `checked_add` on fixed dims and per-register runtime `(h_expr, w_expr)` tracking via `rt::checked_add_dim` for symbolic dims.
-  * `@grayscale` / `grayscale(img)`: HWC or CHW `u8:U255` `RGB`/`BGR` -> `Gray` (`C = 1`), using Pillow's bit-exact BT.601 fixed-point formula `((r * 19595 + g * 38470 + b * 7471 + 32768) >> 16) as u8`.
-  * `@swap_channels` / `swap_channels(img, RGB -> BGR)`: HWC or CHW `u8:U255` or `f32:Unit`, `RGB <-> BGR` only (rejects same-color, `Gray`, `None`, and `Norm`).
-  * Additive 1-channel/BGR runtime helpers (`read_image_u8`, `resize_pil12_gray`, `norm_hwc_c1`, `norm_chw_c1`) leave existing 3-channel RGB MobileNetV3 helpers untouched.
-* **Unified 4-Target Workspace Codegen (`src/codegen.rs`, `src/workspace.rs`, `integration/burn-parity/src/rt.rs`):**
-  * Standardized `#[repr(C)] pub struct Prediction { pub class_id: u32, pub score: f32 }`, zero-clone linear codegen, and single verified `rt.rs` across Burn 0.22 `#![no_std]`, PyO3 0.30, C ABI (`catch_unwind`), and `wasm-bindgen` SIMD.
-* **Isolated Kani `0.68.0` Symbolic Proofs (`src/kernels.rs`, `src/proofs.rs`, `.github/workflows/kani.yml`):**
-  * **11 pure zero-allocation harnesses** verified on `--lib`: `clip8`, overflow-safe image byte length, HWC/CHW bounds, checked `u32` class IDs, `topk_bounds` sanitizer soundness, taint/sink lattice soundness, domain transitions, center-crop bounds, pad dims & copy bounds, exhaustive `u8 x u8 x u8` BT.601 grayscale, and color channels & swap involution.
+* **Two-Path Multi-Photo Batching (Host Supplies Raw Pixel Buffers; No Image Codecs in Core):**
+  * **Static Fixed-Batch `NHWC` `[N, H, W, C]` (Preferred Burn SIMD Path):** Supports batched `@resize`, `@center_crop`, `@pad`, `@grayscale`, `@swap_channels`, `@scale_u8`, `@norm`, `@perm NHWC<->NCHW`, direct rank-4 `@infer`, row-wise `@softmax axis=1`, batched `@topk` returning `BatchList[Prediction,N,K]` (statically distinct from flat `List[Prediction, N*K]`), and `@sanitize topk_bounds_batch(n=N,k=K,classes=C)`.
+  * **Reusable-Session Heterogeneous `run_batch` (Single-Image Sessions):** Emitted automatically alongside `run()` across Rust (`&[(&[u8], usize, usize)]`), PyO3 0.30 (`Vec<(Bound<'_, PyBytes>, usize, usize)>` using safe `.as_bytes()`), C ABI (`<name>_session_run_batch` with `catch_unwind`), and Wasm (concatenated pixel buffer + length/height/width arrays)—reusing already-loaded Burn weights across variable `(H_i, W_i)` photos without changing `run()`.
+* **L2-Normalized Finite-Vector Embeddings (`Domain::Embed`, `@l2_norm`):**
+  * `@l2_norm` (`axis=0` on `f32[D]:C`, `axis=1` on `f32[N,D]:NC`) accumulates squared norms in `f64` with `eps = 1e-12` (matching `torch.nn.functional.normalize`, preventing intermediate `f32` overflow, and returning exact zeros on all-zero vectors).
+  * Enforces Clean-sink taint gates via `finite_vec(dim=D)` and `finite_vec_batch(n=N,dim=D)` sanitizers, emitting `Vec<f32>` (Rust/PyO3), JS `Float32Array` (`wasm-bindgen`), and `*mut f32` (C ABI).
+* **Untouched Single-Image RGB MobileNetV3 Path + 15 Kani `0.68.0` Proofs:**
+  * Leaves all single-image 3-channel RGB helpers unmodified; verifies 15 pure zero-allocation harnesses on `--lib` (adding batch length/slice bounds, `topk_bounds_batch`, `finite_vec`, and embed/batch domain transition proofs).
 
 ## Quick Start
 
 ```bash
-# Run all 30 library unit tests + executable doctest (warnings denied)
+# Run all 36 library unit tests + executable doctest (warnings denied)
 RUSTFLAGS="-D warnings" cargo test
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-# Verify MobileNetV3 and v0.4.1 vision pipelines (.pipe and .zir)
+# Verify single-image, static batch4, and embedding pipelines
 cargo run --release -- check examples/mobilenet.pipe --manifest examples/host.toml
-cargo run --release -- check examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml
-cargo run --release -- check examples/vision_gray.pipe --manifest examples/vision_gray_host.toml
+cargo run --release -- check examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml
+cargo run --release -- check examples/mobilenet_embed.pipe --manifest examples/embed_host.toml
 
-# Emit the unified 4-target workspace (Burn 0.22 #![no_std] + PyO3 + C ABI + Wasm)
-cargo run --release -- emit-workspace examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml --out ./out
-(cd out/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
-(cd out && cargo check --release -p pipeline-c)
+# Emit 4-target workspaces and check #![no_std] wasm32 SIMD + C ABI
+cargo run --release -- emit-workspace examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml --out ./out_batch4
+(cd out_batch4/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+(cd out_batch4 && cargo check --release -p pipeline-c)
 
-# Run all 11 Kani 0.68.0 symbolic proofs (requires kani-verifier 0.68.0)
+# Run all 15 Kani 0.68.0 symbolic proofs (requires kani-verifier 0.68.0)
 cargo kani --lib --output-format terse
 ```
-
-## Explicit v0.4.1 Scope Boundary
-* `@swap_channels` is restricted to `U255` and `Unit` domains (`Norm` channel-swapping is out of scope); `@pad` is restricted to constant `u8` fills on `U255`.
-* Kani proofs verify pure zero-allocation kernel, bounds, grayscale, color-transition, sanitizer, taint, and domain invariants—not the full parser or Burn runtime.

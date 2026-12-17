@@ -1,5 +1,5 @@
 use crate::checker::CheckedProgram;
-use crate::codegen::emit_rust;
+use crate::codegen::{classify_sink_output, emit_rust, OutputKind};
 use crate::ir::Program;
 use crate::manifest::{CapSpec, HostManifest};
 use crate::types::{Diagnostic, Dim, ValueType};
@@ -38,7 +38,7 @@ members = ["core", "bindings/python", "bindings/wasm", "bindings/c"]
 fn emit_core_cargo() -> String {
     r#"[package]
 name = "pipeline-core"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
@@ -116,12 +116,17 @@ impl Model {{
     ))
 }
 
-fn emit_core_lib(pipeline_name: &str, model_stem: Option<&str>) -> String {
+fn emit_core_lib(pipeline_name: &str, model_stem: Option<&str>, out_kind: OutputKind) -> String {
     let session = format!("{}Session", to_pascal(pipeline_name));
     let models_decl = if model_stem.is_some() {
         "#[allow(warnings)]\npub mod models;\n"
     } else {
         ""
+    };
+    let ret_elem = if out_kind.is_embedding() {
+        "f32"
+    } else {
+        "Prediction"
     };
     format!(
         r#"#![no_std]
@@ -143,7 +148,7 @@ pub fn {pipeline_name}(
     height: usize,
     width: usize,
     weight_bytes: &[u8],
-) -> Result<Vec<Prediction>, PipelineError> {{
+) -> Result<Vec<{ret_elem}>, PipelineError> {{
     ZirPipeline::from_weights(weight_bytes)?.run(rgb_u8, height, width)
 }}
 "#
@@ -153,7 +158,7 @@ pub fn {pipeline_name}(
 fn emit_python_cargo() -> String {
     r#"[package]
 name = "pipeline-python"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
@@ -167,8 +172,56 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
     .to_string()
 }
 
-fn emit_python_binding(pipeline_name: &str) -> String {
+fn emit_python_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
     let session = format!("{}Session", to_pascal(pipeline_name));
+    let is_embed = out_kind.is_embedding();
+    let is_batch = out_kind.is_static_batch();
+
+    let py_ret = if is_embed {
+        "Vec<f32>"
+    } else {
+        "Vec<(u32, f32)>"
+    };
+    let map_out = if is_embed {
+        "Ok(out)"
+    } else {
+        "Ok(out.into_iter().map(|p| (p.class_id, p.score)).collect())"
+    };
+
+    let pybytes_use = if !is_batch {
+        "    use pyo3::types::PyBytes;\n"
+    } else {
+        ""
+    };
+
+    let run_batch_method = if !is_batch {
+        let map_batch = if is_embed {
+            "Ok(batch_out)"
+        } else {
+            "Ok(batch_out.into_iter().map(|row| row.into_iter().map(|p| (p.class_id, p.score)).collect()).collect())"
+        };
+        format!(
+            r#"
+        fn run_batch(
+            &self,
+            items: Vec<(Bound<'_, PyBytes>, usize, usize)>,
+        ) -> PyResult<Vec<{py_ret}>> {{
+            let views: Vec<(&[u8], usize, usize)> = items
+                .iter()
+                .map(|(b, h, w)| (b.as_bytes(), *h, *w))
+                .collect();
+            let batch_out = self
+                .inner
+                .run_batch(&views)
+                .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
+            {map_batch}
+        }}
+"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"use pyo3::prelude::*;
 
@@ -176,7 +229,7 @@ fn emit_python_binding(pipeline_name: &str) -> String {
 mod pipeline {{
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-
+{pybytes_use}
     #[pyclass(unsendable)]
     struct {session} {{
         inner: pipeline_core::{session},
@@ -191,14 +244,14 @@ mod pipeline {{
             Ok(Self {{ inner }})
         }}
 
-        fn run(&self, pixels: &[u8], height: usize, width: usize) -> PyResult<Vec<(u32, f32)>> {{
-            let preds = self
+        fn run(&self, pixels: &[u8], height: usize, width: usize) -> PyResult<{py_ret}> {{
+            let out = self
                 .inner
                 .run(pixels, height, width)
                 .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
-            Ok(preds.into_iter().map(|p| (p.class_id, p.score)).collect())
+            {map_out}
         }}
-    }}
+{run_batch_method}    }}
 
     #[pyfunction]
     fn {pipeline_name}(
@@ -206,10 +259,10 @@ mod pipeline {{
         height: usize,
         width: usize,
         model_bytes: &[u8],
-    ) -> PyResult<Vec<(u32, f32)>> {{
-        let preds = pipeline_core::{pipeline_name}(pixels, height, width, model_bytes)
+    ) -> PyResult<{py_ret}> {{
+        let out = pipeline_core::{pipeline_name}(pixels, height, width, model_bytes)
             .map_err(|e| PyValueError::new_err(format!("pipeline error: {{}}", e)))?;
-        Ok(preds.into_iter().map(|p| (p.class_id, p.score)).collect())
+        {map_out}
     }}
 }}
 "#
@@ -219,7 +272,7 @@ mod pipeline {{
 fn emit_wasm_cargo() -> String {
     r#"[package]
 name = "pipeline-wasm"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
@@ -243,17 +296,83 @@ wasm-opt = [
     .to_string()
 }
 
-fn emit_wasm_binding(pipeline_name: &str) -> String {
+fn emit_wasm_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
     let session = format!("{}Session", to_pascal(pipeline_name));
-    format!(
-        r#"use wasm_bindgen::prelude::*;
+    let is_embed = out_kind.is_embedding();
+    let is_batch = out_kind.is_static_batch();
 
+    let js_pred_decl = if is_embed {
+        ""
+    } else {
+        r#"
 #[wasm_bindgen]
-pub struct JsPrediction {{
+pub struct JsPrediction {
     pub class_id: u32,
     pub score: f32,
-}}
+}
+"#
+    };
 
+    let js_ret = if is_embed {
+        "Vec<f32>"
+    } else {
+        "Vec<JsPrediction>"
+    };
+    let map_out = if is_embed {
+        "Ok(out)"
+    } else {
+        "Ok(out.into_iter().map(|p| JsPrediction { class_id: p.class_id, score: p.score }).collect())"
+    };
+
+    let run_batch_method = if !is_batch {
+        let map_flat = if is_embed {
+            "Ok(batch_out.into_iter().flatten().collect())"
+        } else {
+            "Ok(batch_out.into_iter().flatten().map(|p| JsPrediction { class_id: p.class_id, score: p.score }).collect())"
+        };
+        format!(
+            r#"
+    pub fn run_batch(
+        &self,
+        pixels_concat: &[u8],
+        byte_lens: &[u32],
+        heights: &[u32],
+        widths: &[u32],
+    ) -> Result<{js_ret}, JsValue> {{
+        if byte_lens.len() != heights.len() || byte_lens.len() != widths.len() {{
+            return Err(JsValue::from_str("batch metadata arrays must have equal length"));
+        }}
+        let mut views = Vec::with_capacity(byte_lens.len());
+        let mut offset = 0usize;
+        for i in 0..byte_lens.len() {{
+            let len = byte_lens[i] as usize;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| JsValue::from_str("batch byte offset overflow"))?;
+            if end > pixels_concat.len() {{
+                return Err(JsValue::from_str("batch pixel slice exceeds concatenated buffer"));
+            }}
+            views.push((&pixels_concat[offset..end], heights[i] as usize, widths[i] as usize));
+            offset = end;
+        }}
+        if offset != pixels_concat.len() {{
+            return Err(JsValue::from_str("trailing bytes in concatenated batch buffer"));
+        }}
+        let batch_out = self
+            .inner
+            .run_batch(&views)
+            .map_err(|e| JsValue::from_str(&format!("pipeline error: {{}}", e)))?;
+        {map_flat}
+    }}
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"use wasm_bindgen::prelude::*;
+{js_pred_decl}
 #[wasm_bindgen]
 pub struct Wasm{session} {{
     inner: pipeline_core::{session},
@@ -268,20 +387,14 @@ impl Wasm{session} {{
         Ok(Self {{ inner }})
     }}
 
-    pub fn run(&self, pixels: &[u8], height: usize, width: usize) -> Result<Vec<JsPrediction>, JsValue> {{
-        let preds = self
+    pub fn run(&self, pixels: &[u8], height: usize, width: usize) -> Result<{js_ret}, JsValue> {{
+        let out = self
             .inner
             .run(pixels, height, width)
             .map_err(|e| JsValue::from_str(&format!("pipeline error: {{}}", e)))?;
-        Ok(preds
-            .into_iter()
-            .map(|p| JsPrediction {{
-                class_id: p.class_id,
-                score: p.score,
-            }})
-            .collect())
+        {map_out}
     }}
-}}
+{run_batch_method}}}
 
 #[wasm_bindgen]
 pub fn {pipeline_name}(
@@ -289,16 +402,10 @@ pub fn {pipeline_name}(
     height: usize,
     width: usize,
     model_bytes: &[u8],
-) -> Result<Vec<JsPrediction>, JsValue> {{
-    let preds = pipeline_core::{pipeline_name}(pixels, height, width, model_bytes)
+) -> Result<{js_ret}, JsValue> {{
+    let out = pipeline_core::{pipeline_name}(pixels, height, width, model_bytes)
         .map_err(|e| JsValue::from_str(&format!("pipeline error: {{}}", e)))?;
-    Ok(preds
-        .into_iter()
-        .map(|p| JsPrediction {{
-            class_id: p.class_id,
-            score: p.score,
-        }})
-        .collect())
+    {map_out}
 }}
 "#
     )
@@ -307,7 +414,7 @@ pub fn {pipeline_name}(
 fn emit_c_cargo() -> String {
     r#"[package]
 name = "pipeline-c"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
@@ -319,11 +426,81 @@ pipeline-core = { path = "../../core" }
     .to_string()
 }
 
-fn emit_c_binding(pipeline_name: &str) -> String {
+fn emit_c_binding(pipeline_name: &str, out_kind: OutputKind) -> String {
     let session = format!("{}Session", to_pascal(pipeline_name));
+    let is_embed = out_kind.is_embedding();
+    let is_batch = out_kind.is_static_batch();
+    let out_ty = if is_embed { "f32" } else { "Prediction" };
+    let core_use = if is_embed {
+        format!("use pipeline_core::{session};")
+    } else {
+        format!("use pipeline_core::{{Prediction, {session}}};")
+    };
+
+    let run_batch_fn = if !is_batch {
+        format!(
+            r#"
+#[no_mangle]
+pub unsafe extern "C" fn {pipeline_name}_session_run_batch(
+    session: *const {session},
+    pixels_ptrs: *const *const u8,
+    pixels_lens: *const usize,
+    heights: *const usize,
+    widths: *const usize,
+    count: usize,
+    out_buf: *mut {out_ty},
+    out_cap: usize,
+) -> isize {{
+    if session.is_null() || out_buf.is_null() {{
+        return -1;
+    }}
+    if count == 0 {{
+        return 0;
+    }}
+    if pixels_ptrs.is_null() || pixels_lens.is_null() || heights.is_null() || widths.is_null() {{
+        return -1;
+    }}
+    let res = catch_unwind(AssertUnwindSafe(|| {{
+        let sess = &*session;
+        let ptrs = slice::from_raw_parts(pixels_ptrs, count);
+        let lens = slice::from_raw_parts(pixels_lens, count);
+        let hs = slice::from_raw_parts(heights, count);
+        let ws = slice::from_raw_parts(widths, count);
+        let mut views = Vec::with_capacity(count);
+        for i in 0..count {{
+            if ptrs[i].is_null() {{
+                return -1;
+            }}
+            views.push((slice::from_raw_parts(ptrs[i], lens[i]), hs[i], ws[i]));
+        }}
+        match sess.run_batch(&views) {{
+            Ok(batch) => {{
+                let mut written = 0usize;
+                for row in batch {{
+                    for item in row {{
+                        if written >= out_cap {{
+                            return written as isize;
+                        }}
+                        *out_buf.add(written) = item;
+                        written += 1;
+                    }}
+                }}
+                written as isize
+            }}
+            Err(_) => -2,
+        }}
+    }}));
+    res.unwrap_or(-3)
+}}
+"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"use core::slice;
-use pipeline_core::{{Prediction, {session}}};
+{core_use}
 use std::panic::{{catch_unwind, AssertUnwindSafe}};
 
 #[no_mangle]
@@ -351,7 +528,7 @@ pub unsafe extern "C" fn {pipeline_name}_session_run(
     pixels_len: usize,
     height: usize,
     width: usize,
-    out_buf: *mut Prediction,
+    out_buf: *mut {out_ty},
     out_cap: usize,
 ) -> isize {{
     if session.is_null() || pixels.is_null() || out_buf.is_null() {{
@@ -361,10 +538,10 @@ pub unsafe extern "C" fn {pipeline_name}_session_run(
         let sess = &*session;
         let px = slice::from_raw_parts(pixels, pixels_len);
         match sess.run(px, height, width) {{
-            Ok(preds) => {{
-                let n = preds.len().min(out_cap);
-                for (i, p) in preds.into_iter().take(n).enumerate() {{
-                    *out_buf.add(i) = p;
+            Ok(items) => {{
+                let n = items.len().min(out_cap);
+                for (i, item) in items.into_iter().take(n).enumerate() {{
+                    *out_buf.add(i) = item;
                 }}
                 n as isize
             }}
@@ -373,7 +550,7 @@ pub unsafe extern "C" fn {pipeline_name}_session_run(
     }}));
     res.unwrap_or(-3)
 }}
-
+{run_batch_fn}
 #[no_mangle]
 pub unsafe extern "C" fn {pipeline_name}_session_free(session: *mut {session}) {{
     if !session.is_null() {{
@@ -391,7 +568,7 @@ pub unsafe extern "C" fn {pipeline_name}_c(
     width: usize,
     model_bytes: *const u8,
     model_len: usize,
-    out_buf: *mut Prediction,
+    out_buf: *mut {out_ty},
     out_cap: usize,
 ) -> isize {{
     if pixels.is_null() || model_bytes.is_null() || out_buf.is_null() {{
@@ -401,10 +578,10 @@ pub unsafe extern "C" fn {pipeline_name}_c(
         let px = slice::from_raw_parts(pixels, pixels_len);
         let mb = slice::from_raw_parts(model_bytes, model_len);
         match pipeline_core::{pipeline_name}(px, height, width, mb) {{
-            Ok(preds) => {{
-                let n = preds.len().min(out_cap);
-                for (i, p) in preds.into_iter().take(n).enumerate() {{
-                    *out_buf.add(i) = p;
+            Ok(items) => {{
+                let n = items.len().min(out_cap);
+                for (i, item) in items.into_iter().take(n).enumerate() {{
+                    *out_buf.add(i) = item;
                 }}
                 n as isize
             }}
@@ -440,6 +617,7 @@ pub fn emit_workspace(
         ));
     }
 
+    let out_kind = classify_sink_output(prog, manifest)?;
     let generated_rs = emit_rust(prog, manifest, checked)?;
     let model_rs = emit_core_model(prog, manifest, model_stem)?;
 
@@ -448,7 +626,7 @@ pub fn emit_workspace(
     files.insert("core/Cargo.toml".to_string(), emit_core_cargo());
     files.insert(
         "core/src/lib.rs".to_string(),
-        emit_core_lib(pipeline_name, model_stem),
+        emit_core_lib(pipeline_name, model_stem, out_kind),
     );
     files.insert("core/src/model.rs".to_string(), model_rs);
     files.insert("core/src/rt.rs".to_string(), UNIFIED_RT_RS.to_string());
@@ -460,19 +638,19 @@ pub fn emit_workspace(
     );
     files.insert(
         "bindings/python/src/lib.rs".to_string(),
-        emit_python_binding(pipeline_name),
+        emit_python_binding(pipeline_name, out_kind),
     );
 
     files.insert("bindings/wasm/Cargo.toml".to_string(), emit_wasm_cargo());
     files.insert(
         "bindings/wasm/src/lib.rs".to_string(),
-        emit_wasm_binding(pipeline_name),
+        emit_wasm_binding(pipeline_name, out_kind),
     );
 
     files.insert("bindings/c/Cargo.toml".to_string(), emit_c_cargo());
     files.insert(
         "bindings/c/src/lib.rs".to_string(),
-        emit_c_binding(pipeline_name),
+        emit_c_binding(pipeline_name, out_kind),
     );
 
     Ok(Workspace { files })

@@ -143,6 +143,7 @@ pub enum DomainTag {
     Norm,
     Logits,
     Probs,
+    Embed,
 }
 
 impl DomainTag {
@@ -153,6 +154,7 @@ impl DomainTag {
             Domain::Norm { .. } => DomainTag::Norm,
             Domain::Logits => DomainTag::Logits,
             Domain::Probs => DomainTag::Probs,
+            Domain::Embed => DomainTag::Embed,
         }
     }
 }
@@ -286,5 +288,128 @@ pub fn transition_grayscale(src_color: Color, domain: DomainTag) -> Option<Color
     match src_color {
         Color::Rgb | Color::Bgr => Some(Color::Gray),
         Color::Gray | Color::None => None,
+    }
+}
+
+/// Overflow-safe batched image buffer length (`batch * height * width * channels`).
+#[inline]
+pub fn checked_batch_image_byte_len(
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Option<usize> {
+    if batch == 0 {
+        return None;
+    }
+    let single = checked_image_byte_len(height, width, channels)?;
+    batch.checked_mul(single)
+}
+
+/// Overflow-safe flat slice bounds `[start, end)` for item `item_idx` in a contiguous batch
+/// of `batch` items each of length `item_len`. Guarantees `end <= batch * item_len`.
+#[inline]
+pub fn checked_batch_slice_range(
+    item_idx: usize,
+    batch: usize,
+    item_len: usize,
+) -> Option<(usize, usize)> {
+    if batch == 0 || item_len == 0 || item_idx >= batch {
+        return None;
+    }
+    let _total = batch.checked_mul(item_len)?;
+    let start = item_idx.checked_mul(item_len)?;
+    let end = start.checked_add(item_len)?;
+    Some((start, end))
+}
+
+/// Pure parameter validity predicate for `topk_bounds_batch(n=N,k=K,classes=C)`.
+#[inline]
+pub fn validate_topk_batch_policy_params(n: usize, k: usize, classes: usize) -> bool {
+    n > 0 && k > 0 && classes > 0 && k <= classes && n.checked_mul(k).is_some()
+}
+
+/// Pure parameter validity predicate for `finite_vec(dim=D)`.
+#[inline]
+pub fn validate_finite_vec_policy_params(dim: usize) -> bool {
+    dim > 0
+}
+
+/// Pure parameter validity predicate for `finite_vec_batch(n=N,dim=D)`.
+#[inline]
+pub fn validate_finite_vec_batch_policy_params(n: usize, dim: usize) -> bool {
+    n > 0 && dim > 0 && n.checked_mul(dim).is_some()
+}
+
+/// Pure zero-allocation runtime sanitizer contract corresponding to
+/// `@sanitize %reg topk_bounds_batch(n=N,k=K,classes=C)` over flat row-major slices.
+pub fn validate_topk_bounds_batch_slice(
+    class_ids: &[u32],
+    scores: &[f32],
+    n: usize,
+    k: usize,
+    classes: usize,
+) -> Result<(), &'static str> {
+    if !validate_topk_batch_policy_params(n, k, classes) {
+        return Err("invalid batch topk policy parameters");
+    }
+    let expected = match n.checked_mul(k) {
+        Some(v) => v,
+        None => return Err("batch topk size overflow"),
+    };
+    if class_ids.len() != scores.len() || class_ids.len() != expected {
+        return Err("batched prediction count does not match n * k");
+    }
+    let mut row = 0;
+    while row < n {
+        let start = row * k;
+        let end = start + k;
+        validate_topk_bounds_slice(&class_ids[start..end], &scores[start..end], k, classes)?;
+        row += 1;
+    }
+    Ok(())
+}
+
+/// Pure zero-allocation runtime sanitizer contract corresponding to
+/// `@sanitize %reg finite_vec(dim=D)` and `@sanitize %reg finite_vec_batch(n=N,dim=D)`.
+pub fn validate_finite_vec_slice(values: &[f32], expected_len: usize) -> Result<(), &'static str> {
+    if expected_len == 0 || values.len() != expected_len {
+        return Err("embedding vector length does not match expected dimension");
+    }
+    let mut i = 0;
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return Err("non-finite value in embedding vector");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Pure domain/dtype transition for `@l2_norm`: allows `(f32, Logits|Embed) -> (f32, Embed)`.
+#[inline]
+pub fn transition_l2_norm(dtype: DType, domain: DomainTag) -> Option<(DType, DomainTag)> {
+    if dtype == DType::F32 && matches!(domain, DomainTag::Logits | DomainTag::Embed) {
+        Some((DType::F32, DomainTag::Embed))
+    } else {
+        None
+    }
+}
+
+/// Pure transition for `@softmax` across single-image (`rank=1, axis=0`) and static-batch
+/// (`rank=2, axis=1, batch > 1`) tensors: only `(f32, Logits) -> (f32, Probs)`.
+#[inline]
+pub fn transition_batch_softmax(
+    dtype: DType,
+    domain: DomainTag,
+    rank: usize,
+    axis: usize,
+    batch_size: usize,
+) -> Option<(DType, DomainTag)> {
+    let valid_rank_axis = (rank == 1 && axis == 0) || (rank == 2 && axis == 1 && batch_size > 1);
+    if valid_rank_axis && dtype == DType::F32 && domain == DomainTag::Logits {
+        Some((DType::F32, DomainTag::Probs))
+    } else {
+        None
     }
 }

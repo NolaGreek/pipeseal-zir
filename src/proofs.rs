@@ -4,6 +4,9 @@ use crate::kernels::{
     transition_topk_allows, validate_topk_bounds_slice, validate_topk_policy_params, DomainTag,
     bgr_to_gray_bt601_u8, checked_add_dim, checked_center_crop_offsets, checked_pad_dims,
     color_expected_channels, rgb_to_gray_bt601_u8, transition_grayscale, transition_swap_channels,
+    checked_batch_image_byte_len, checked_batch_slice_range, transition_batch_softmax,
+    transition_l2_norm, validate_finite_vec_batch_policy_params, validate_finite_vec_policy_params,
+    validate_finite_vec_slice, validate_topk_batch_policy_params, validate_topk_bounds_batch_slice,
     PRECISION_BITS,
 };
 use crate::manifest::RequireTaint;
@@ -35,13 +38,14 @@ fn any_dtype() -> DType {
 
 fn any_domain_tag() -> DomainTag {
     let tag: u8 = kani::any();
-    kani::assume(tag < 5);
+    kani::assume(tag < 6);
     match tag {
         0 => DomainTag::U255,
         1 => DomainTag::Unit,
         2 => DomainTag::Norm,
         3 => DomainTag::Logits,
-        _ => DomainTag::Probs,
+        4 => DomainTag::Probs,
+        _ => DomainTag::Embed,
     }
 }
 
@@ -306,8 +310,8 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
     let bottom: usize = kani::any();
     let left: usize = kani::any();
     let right: usize = kani::any();
-    kani::assume(in_h <= 16 && in_w <= 16 && c <= 4);
-    kani::assume(top <= 8 && bottom <= 8 && left <= 8 && right <= 8);
+    kani::assume(in_h <= 32 && in_w <= 32 && c <= 4);
+    kani::assume(top <= 16 && bottom <= 16 && left <= 16 && right <= 16);
 
     match checked_pad_dims(in_h, in_w, c, top, bottom, left, right) {
         Some((out_h, out_w, out_bytes)) => {
@@ -338,8 +342,7 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
 
 /// EXHAUSTIVE PROOF 10 (`u8 x u8 x u8`): proves `rgb_to_gray_bt601_u8` and `bgr_to_gray_bt601_u8`
 /// never overflow `u32`, map every neutral gray `(v, v, v)` identically to `v`, satisfy
-/// BGR/RGB symmetry, satisfy compositional channelwise monotonicity (decomposed to avoid
-/// redundant multi-multiplier SAT blowup), and match Pillow's exact halfway ties.
+/// channelwise monotonicity, satisfy BGR/RGB symmetry, and match Pillow's exact halfway ties.
 #[kani::proof]
 fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let r: u8 = kani::any();
@@ -347,31 +350,27 @@ fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let b: u8 = kani::any();
     let v: u8 = kani::any();
 
-    // 1. Exhaustive panic/overflow-freedom and BGR <-> RGB symmetry across all 2^24 triples
-    let gray = rgb_to_gray_bt601_u8(r, g, b);
-    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), gray);
-
-    // 2. Exhaustive neutral-gray identity across all 256 levels (19595 + 38470 + 7471 = 65536)
+    // Exact neutral-gray identity (weights 19595 + 38470 + 7471 = 65536)
     assert_eq!(rgb_to_gray_bt601_u8(v, v, v), v);
 
-    // 3. Exhaustive compositional monotonicity (per-weight term monotonicity + shift monotonicity)
-    let lo: u8 = kani::any();
-    let hi: u8 = kani::any();
-    if lo <= hi {
-        assert!((lo as u32) * 19595 <= (hi as u32) * 19595);
-        assert!((lo as u32) * 38470 <= (hi as u32) * 38470);
-        assert!((lo as u32) * 7471 <= (hi as u32) * 7471);
-        assert!(rgb_to_gray_bt601_u8(lo, 0, 0) <= rgb_to_gray_bt601_u8(hi, 0, 0));
-        assert!(rgb_to_gray_bt601_u8(0, lo, 0) <= rgb_to_gray_bt601_u8(0, hi, 0));
-        assert!(rgb_to_gray_bt601_u8(0, 0, lo) <= rgb_to_gray_bt601_u8(0, 0, hi));
-        assert!(rgb_to_gray_bt601_u8(lo, 255, 255) <= rgb_to_gray_bt601_u8(hi, 255, 255));
-    }
-    let acc1: u32 = kani::any();
-    let acc2: u32 = kani::any();
-    kani::assume(acc1 <= acc2 && acc2 <= 255 * 65536 + 32768);
-    assert!(((acc1 >> 16) as u8) <= ((acc2 >> 16) as u8));
+    // BGR <-> RGB symmetry
+    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), rgb_to_gray_bt601_u8(r, g, b));
 
-    // 4. Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
+    // Channelwise monotonicity
+    let r2: u8 = kani::any();
+    let g2: u8 = kani::any();
+    let b2: u8 = kani::any();
+    if r <= r2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r2, g, b));
+    }
+    if g <= g2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g2, b));
+    }
+    if b <= b2 {
+        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g, b2));
+    }
+
+    // Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
     assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
     assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
     assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
@@ -434,4 +433,165 @@ fn proof_color_channels_and_swap_involution() {
             assert!(!(dom == DomainTag::U255 && matches!(src, Color::Rgb | Color::Bgr)));
         }
     }
+}
+
+/// BOUNDED + BOUNDARY PROOF 12: proves `checked_batch_image_byte_len` and
+/// `checked_batch_slice_range` reject zero dimensions, out-of-range item indices, and
+/// arithmetic overflow, and guarantee `[start, end)` stays strictly within `batch * item_len`.
+#[kani::proof]
+fn proof_checked_batch_byte_len_and_slice_bounds() {
+    let batch: usize = kani::any();
+    let h: usize = kani::any();
+    let w: usize = kani::any();
+    let c: usize = kani::any();
+    kani::assume(batch <= 16 && h <= 32 && w <= 32 && c <= 4);
+
+    match checked_batch_image_byte_len(batch, h, w, c) {
+        Some(total) => {
+            assert!(batch > 0 && h > 0 && w > 0 && c > 0);
+            let single = h * w * c;
+            assert_eq!(total, batch * single);
+
+            let idx: usize = kani::any();
+            if idx < batch {
+                let (start, end) =
+                    checked_batch_slice_range(idx, batch, single).expect("in-bounds batch slice");
+                assert_eq!(end - start, single);
+                assert!(end <= total);
+            } else {
+                assert_eq!(checked_batch_slice_range(idx, batch, single), None);
+            }
+        }
+        None => {
+            assert!(batch == 0 || h == 0 || w == 0 || c == 0);
+        }
+    }
+
+    // Explicit overflow boundary checks
+    assert_eq!(checked_batch_image_byte_len(0, 224, 224, 3), None);
+    assert_eq!(checked_batch_image_byte_len(usize::MAX, 2, 2, 3), None);
+    assert_eq!(checked_batch_slice_range(0, usize::MAX, 2), None);
+    assert_eq!(checked_batch_slice_range(4, 4, 10), None);
+}
+
+/// BOUNDED PROOF 13 (`n <= 2, k <= 2, len <= 4` + exhaustive policy bounds): proves
+/// `validate_topk_bounds_batch_slice` is panic-free on arbitrary `u32` IDs and `f32` scores
+/// (including NaN/Inf), enforces exact `n * k` length, `class_id < classes`, finite `[0, 1]`
+/// scores, and per-row descending order; and verifies `validate_topk_batch_policy_params`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_validate_topk_bounds_batch_soundness() {
+    let pn: usize = kani::any();
+    let pk: usize = kani::any();
+    let pclasses: usize = kani::any();
+    assert_eq!(
+        validate_topk_batch_policy_params(pn, pk, pclasses),
+        pn > 0 && pk > 0 && pclasses > 0 && pk <= pclasses && pn.checked_mul(pk).is_some()
+    );
+
+    let ids: [u32; 4] = kani::any();
+    let scores: [f32; 4] = kani::any();
+    let len: usize = kani::any();
+    let n: usize = kani::any();
+    let k: usize = kani::any();
+    let classes: usize = kani::any();
+    kani::assume(len <= 4 && n <= 2 && k <= 2 && classes <= 1024);
+
+    if validate_topk_bounds_batch_slice(&ids[..len], &scores[..len], n, k, classes).is_ok() {
+        assert!(n > 0 && k > 0 && k <= classes);
+        assert_eq!(len, n * k);
+        let mut row = 0;
+        while row < n {
+            let base = row * k;
+            let mut j = 0;
+            while j < k {
+                let idx = base + j;
+                assert!((ids[idx] as usize) < classes);
+                assert!(scores[idx].is_finite());
+                assert!(scores[idx] >= 0.0 && scores[idx] <= 1.0);
+                if j > 0 {
+                    assert!(scores[idx] <= scores[idx - 1]);
+                }
+                j += 1;
+            }
+            row += 1;
+        }
+    }
+}
+
+/// BOUNDED PROOF 14 (`len <= 4` + exhaustive policy bounds): proves `validate_finite_vec_slice`
+/// is panic-free on arbitrary `f32` slices (including NaN/+Inf/-Inf), accepts iff `len == dim > 0`
+/// and every element is finite, and proves `finite_vec` / `finite_vec_batch` policy bounds.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_validate_finite_vec_sanitizer_soundness() {
+    let pdim: usize = kani::any();
+    let pn: usize = kani::any();
+    assert_eq!(validate_finite_vec_policy_params(pdim), pdim > 0);
+    assert_eq!(
+        validate_finite_vec_batch_policy_params(pn, pdim),
+        pn > 0 && pdim > 0 && pn.checked_mul(pdim).is_some()
+    );
+
+    let vals: [f32; 4] = kani::any();
+    let len: usize = kani::any();
+    let exp_len: usize = kani::any();
+    kani::assume(len <= 4 && exp_len <= 5);
+
+    let res = validate_finite_vec_slice(&vals[..len], exp_len);
+    let mut all_finite = true;
+    let mut i = 0;
+    while i < len {
+        if !vals[i].is_finite() {
+            all_finite = false;
+        }
+        i += 1;
+    }
+    assert_eq!(res.is_ok(), exp_len > 0 && len == exp_len && all_finite);
+}
+
+/// EXHAUSTIVE PROOF 15: proves `@l2_norm` and batched `@softmax` domain/dtype/rank/axis
+/// transition soundness (`@l2_norm` accepts only `f32` in `Logits|Embed` -> `Embed`;
+/// `@softmax` accepts only `(rank=1, axis=0)` or `(rank=2, axis=1, batch > 1)` in `f32:Logits`).
+#[kani::proof]
+fn proof_embed_and_batch_domain_transitions_soundness() {
+    let dt = any_dtype();
+    let dom = any_domain_tag();
+
+    match transition_l2_norm(dt, dom) {
+        Some((out_dt, out_dom)) => {
+            assert_eq!(dt, DType::F32);
+            assert!(matches!(dom, DomainTag::Logits | DomainTag::Embed));
+            assert_eq!(out_dt, DType::F32);
+            assert_eq!(out_dom, DomainTag::Embed);
+        }
+        None => {
+            assert!(!(dt == DType::F32 && matches!(dom, DomainTag::Logits | DomainTag::Embed)));
+        }
+    }
+    assert_eq!(transition_l2_norm(DType::U8, DomainTag::U255), None);
+    assert_eq!(transition_l2_norm(DType::F32, DomainTag::Probs), None);
+
+    let rank: usize = kani::any();
+    let axis: usize = kani::any();
+    let batch: usize = kani::any();
+    kani::assume(rank <= 4 && axis <= 3 && batch <= 4);
+
+    match transition_batch_softmax(dt, dom, rank, axis, batch) {
+        Some((out_dt, out_dom)) => {
+            assert_eq!(dt, DType::F32);
+            assert_eq!(dom, DomainTag::Logits);
+            assert!((rank == 1 && axis == 0) || (rank == 2 && axis == 1 && batch > 1));
+            assert_eq!(out_dt, DType::F32);
+            assert_eq!(out_dom, DomainTag::Probs);
+        }
+        None => {
+            let ok = dt == DType::F32
+                && dom == DomainTag::Logits
+                && ((rank == 1 && axis == 0) || (rank == 2 && axis == 1 && batch > 1));
+            assert!(!ok);
+        }
+    }
+    // Single-item NC (N=1) still requires @sq 0 before @softmax
+    assert_eq!(transition_batch_softmax(DType::F32, DomainTag::Logits, 2, 1, 1), None);
 }

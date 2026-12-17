@@ -8,6 +8,11 @@ pub mod model {
     include!(concat!(env!("OUT_DIR"), "/model/mobilenetv3_small.rs"));
 }
 
+#[allow(warnings)]
+pub mod model_b4 {
+    include!(concat!(env!("OUT_DIR"), "/model/mobilenetv3_small_b4.rs"));
+}
+
 pub mod generated;
 pub mod rt;
 
@@ -236,5 +241,142 @@ mod tests {
         assert_eq!(n_hwc, n_chw);
 
         println!("VISION OPS PARITY OK: grayscale=0px_diff | gray_resize=0px_diff | center_crop=0px_diff | pad=0px_diff | swap_involution=exact");
+    }
+
+    #[test]
+    fn end_to_end_mobilenetv3_batch4_run_batch_and_l2_norm_parity_against_pytorch_golden() {
+        use burn::tensor::{Bytes, Device, Tensor, TensorData};
+
+        let fixtures_dir = Path::new("fixtures");
+
+        // 1. Reusable-session heterogeneous `ZirPipeline::run_batch` across all 4 variable-sized images
+        let single_bpk = concat!(env!("OUT_DIR"), "/model/mobilenetv3_small.bpk");
+        let single_weights = fs::read(single_bpk).expect("missing single mobilenetv3_small.bpk");
+        let single_pipe = ZirPipeline::from_weights(&single_weights).expect("load single model");
+
+        let golden_txt = fs::read_to_string(fixtures_dir.join("golden.txt")).unwrap();
+        let mut raw_bufs: Vec<(Vec<u8>, usize, usize, Vec<(u32, f32)>)> = Vec::new();
+        for raw_line in golden_txt.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('|').collect();
+            let h: usize = parts[1].parse().unwrap();
+            let w: usize = parts[2].parse().unwrap();
+            let raw = fs::read(fixtures_dir.join(parts[3])).unwrap();
+            let exp: Vec<(u32, f32)> = parts[5]
+                .split(',')
+                .map(|p| {
+                    let (cid, sc) = p.split_once(':').unwrap();
+                    (cid.parse::<u32>().unwrap(), sc.parse::<f32>().unwrap())
+                })
+                .collect();
+            raw_bufs.push((raw, h, w, exp));
+        }
+        let batch_views: Vec<(&[u8], usize, usize)> = raw_bufs
+            .iter()
+            .map(|(b, h, w, _)| (b.as_slice(), *h, *w))
+            .collect();
+        let het_out = single_pipe
+            .run_batch(&batch_views)
+            .expect("heterogeneous ZirPipeline::run_batch failed");
+        assert_eq!(het_out.len(), raw_bufs.len());
+        for (idx, (preds, (_, _, _, exp))) in het_out.iter().zip(raw_bufs.iter()).enumerate() {
+            assert_eq!(preds.len(), 5);
+            for r in 0..5 {
+                assert_eq!(preds[r].class_id, exp[r].0, "run_batch item {} rank {} id mismatch", idx, r);
+                assert!((preds[r].score - exp[r].1).abs() <= 1e-4);
+            }
+        }
+        println!("RUN_BATCH HETEROGENEOUS PARITY OK: {} variable-size images matched 5/5 Top-5", het_out.len());
+
+        // 2. Static fixed-batch N=4 Burn 0.22 MobileNetV3-Small parity (exact generated_batch4.rs path)
+        let b4_bpk = concat!(env!("OUT_DIR"), "/model/mobilenetv3_small_b4.bpk");
+        let b4_weights = fs::read(b4_bpk).expect("missing mobilenetv3_small_b4.bpk");
+        let device = Device::flex();
+        let model_b4 = crate::model_b4::Model::from_bytes(Bytes::from_bytes_vec(b4_weights), &device);
+
+        let batch4_raw = fs::read(fixtures_dir.join("batch4_64x64_raw.bin")).unwrap();
+        let r_0 = rt::read_batch_image_u8(&batch4_raw, 4, 64, 64, 3).unwrap();
+        let r_1 = rt::resize_pil12_rgb_batch(&r_0, 4, 64, 64, 224, 224).unwrap();
+        let r_2 = rt::scale_u8(&r_1);
+        let r_3 = rt::norm_nhwc(
+            &r_2,
+            [0.485_f32, 0.456_f32, 0.406_f32],
+            [0.229_f32, 0.224_f32, 0.225_f32],
+        )
+        .unwrap();
+        let r_4 = rt::perm_nhwc_to_nchw(&r_3, 4, 224, 224, 3).unwrap();
+        let r_5 = model_b4.forward(Tensor::<4>::from_data(TensorData::new(r_4, [4, 3, 224, 224]), &device));
+        let flat_logits = rt::tensor_nc_to_flat(r_5, 4).unwrap();
+        let r_6 = rt::softmax_nc(&flat_logits, 4, 1000).unwrap();
+        let r_7 = rt::topk_nc(&r_6, 4, 1000, 5).unwrap();
+        let r_8 = rt::sanitize_topk_bounds_batch(r_7, 4, 5, 1000).unwrap();
+        assert_eq!(r_8.len(), 20);
+
+        let b4_golden = fs::read_to_string(fixtures_dir.join("golden_batch4.txt")).unwrap();
+        let mut b4_max_drift = 0.0_f32;
+        let mut rows_checked = 0usize;
+        for raw_line in b4_golden.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('|').collect();
+            let row_idx: usize = parts[0].parse().unwrap();
+            let exp_top5: Vec<(u32, f32)> = parts[1]
+                .split(',')
+                .map(|p| {
+                    let (cid, sc) = p.split_once(':').unwrap();
+                    (cid.parse::<u32>().unwrap(), sc.parse::<f32>().unwrap())
+                })
+                .collect();
+            let got_row = &r_8[row_idx * 5..(row_idx + 1) * 5];
+            for j in 0..5 {
+                assert_eq!(got_row[j].class_id, exp_top5[j].0, "batch4 row {} rank {} id mismatch", row_idx, j);
+                let drift = (got_row[j].score - exp_top5[j].1).abs();
+                if drift > b4_max_drift {
+                    b4_max_drift = drift;
+                }
+                assert!(drift <= 1e-4, "batch4 row {} rank {} drift {}", row_idx, j, drift);
+            }
+            rows_checked += 1;
+        }
+        assert_eq!(rows_checked, 4);
+
+        // 3. L2-norm (`rt::l2_norm_nc` + `rt::l2_norm_1d` + `rt::sanitize_finite_vec`) parity vs PyTorch F.normalize(p=2, eps=1e-12)
+        let emb_batch = rt::l2_norm_nc(&flat_logits, 4, 1000).unwrap();
+        let emb_clean = rt::sanitize_finite_vec(emb_batch, 4000).unwrap();
+        let exp_emb_bytes = fs::read(fixtures_dir.join("batch4_l2norm_f32.bin")).unwrap();
+        assert_eq!(exp_emb_bytes.len(), 4000 * 4);
+        let mut l2_max_drift = 0.0_f32;
+        for i in 0..4000 {
+            let exp_v = f32::from_le_bytes([
+                exp_emb_bytes[i * 4],
+                exp_emb_bytes[i * 4 + 1],
+                exp_emb_bytes[i * 4 + 2],
+                exp_emb_bytes[i * 4 + 3],
+            ]);
+            let d = (emb_clean[i] - exp_v).abs();
+            if d > l2_max_drift {
+                l2_max_drift = d;
+            }
+            assert!(d <= 1e-4, "l2_norm drift {} at index {}", d, i);
+        }
+
+        // Edge cases: all-zero vector -> exact zeros; huge finite f32 (1e25) -> no f32 overflow; NaN rejected by sanitizer
+        assert_eq!(rt::l2_norm_1d(&[0.0_f32, 0.0, 0.0]).unwrap(), vec![0.0_f32, 0.0, 0.0]);
+        let huge = rt::l2_norm_1d(&[1e25_f32, 1e25_f32]).unwrap();
+        assert!((huge[0] - core::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!(matches!(
+            rt::sanitize_finite_vec(vec![0.5, f32::NAN], 2),
+            Err(PipelineError::SanitizerViolation(_))
+        ));
+
+        println!(
+            "STATIC BATCH4 & L2_NORM PARITY OK: 4/4 rows top5=5/5 (max_drift={:.3e}) | l2_norm_4x1000 max_drift={:.3e}",
+            b4_max_drift, l2_max_drift
+        );
     }
 }

@@ -138,6 +138,49 @@ def main() -> None:
     (out_dir / "vision_pad_3_5_2_4_v77.bin").write_bytes(np.array(v_pil_pad, dtype=np.uint8).tobytes())
     print("Wrote deterministic Pillow v0.4.0 vision-op golden fixtures (grayscale, gray resize, center_crop, pad)")
 
+    # Static fixed-batch N=4 MobileNetV3-Small ONNX export and PyTorch Top-5 + F.normalize(p=2, eps=1e-12) goldens
+    b4_onnx_path = out_dir / "mobilenetv3_small_b4.onnx"
+    dummy_b4 = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
+    torch.onnx.export(
+        model,
+        dummy_b4,
+        str(b4_onnx_path),
+        input_names=["input"],
+        output_names=["logits"],
+        opset_version=17,
+        do_constant_folding=True,
+        dynamo=False,
+    )
+    print(f"Exported {b4_onnx_path} ({b4_onnx_path.stat().st_size:,} bytes)")
+
+    b4_raw_frames = []
+    b4_tensors = []
+    for idx, seed in enumerate([501, 502, 503, 504]):
+        raw_f = make_pattern_image(64, 64, seed)
+        b4_raw_frames.append(raw_f)
+        pil_res = Image.fromarray(raw_f, mode="RGB").resize((224, 224), Image.Resampling.BILINEAR)
+        res_arr = np.array(pil_res, dtype=np.uint8)
+        x = (res_arr.astype(np.float32) / np.float32(255.0) - MEAN) / STD
+        b4_tensors.append(np.transpose(x, (2, 0, 1)))
+
+    (out_dir / "batch4_64x64_raw.bin").write_bytes(np.stack(b4_raw_frames, axis=0).tobytes())
+    b4_nchw = np.stack(b4_tensors, axis=0).astype(np.float32)
+    with torch.no_grad():
+        b4_logits = model(torch.from_numpy(b4_nchw))
+        b4_probs = torch.softmax(b4_logits, dim=1)
+        b4_vals, b4_idxs = torch.topk(b4_probs, k=5, dim=1)
+        b4_l2 = torch.nn.functional.normalize(b4_logits, p=2.0, dim=1, eps=1e-12)
+
+    b4_lines = ["# row_idx|class0:score0,...,class4:score4"]
+    for row in range(4):
+        top5_s = ",".join(
+            f"{int(i)}:{float(v):.8f}" for i, v in zip(b4_idxs[row].tolist(), b4_vals[row].tolist())
+        )
+        b4_lines.append(f"{row}|{top5_s}")
+    (out_dir / "golden_batch4.txt").write_text("\n".join(b4_lines) + "\n", encoding="utf-8")
+    (out_dir / "batch4_l2norm_f32.bin").write_bytes(b4_l2.numpy().astype("<f4").tobytes())
+    print("Wrote static N=4 MobileNetV3-Small Top-5 and F.normalize(p=2, eps=1e-12) golden fixtures")
+
 
 if __name__ == "__main__":
     main()

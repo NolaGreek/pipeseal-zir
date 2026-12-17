@@ -1,0 +1,20 @@
+# Host-owned capability policy manifest for static fixed-batch N=4 L2-normalized embeddings
+[caps."cap.input.rgb_u8_b4"]
+kind = "input"
+type = "u8[4,H,W,3]:NHWC:RGB:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.mobilenet_v3_b4"]
+kind = "onnx"
+path = "fixtures/mobilenetv3_small_b4.onnx"
+input = "f32[4,3,224,224]:NCHW:RGB:Norm(0.485,0.456,0.406|0.229,0.224,0.225)"
+output = "f32[4,1000]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.embed_batch4_clean"]
+kind = "sink"
+type = "f32[4,1000]:NC:Embed"
+require_taint = "Clean"
+allowed_sanitizers = ["finite_vec_batch(n=4,dim=1000)"]
+max_uses = 1

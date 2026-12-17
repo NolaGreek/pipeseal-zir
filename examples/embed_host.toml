@@ -1,0 +1,20 @@
+# Host-owned capability policy manifest for single-image L2-normalized embeddings
+[caps."cap.input.rgb_u8"]
+kind = "input"
+type = "u8[H,W,3]:HWC:RGB:U255"
+taint = "Tainted"
+max_uses = 1
+
+[caps."cap.onnx.mobilenet_v3"]
+kind = "onnx"
+path = "fixtures/mobilenetv3_small.onnx"
+input = "f32[1,3,224,224]:NCHW:RGB:Norm(0.485,0.456,0.406|0.229,0.224,0.225)"
+output = "f32[1,1000]:NC:Logits"
+max_uses = 1
+
+[caps."cap.sink.embed_1000_clean"]
+kind = "sink"
+type = "f32[1000]:C:Embed"
+require_taint = "Clean"
+allowed_sanitizers = ["finite_vec(dim=1000)"]
+max_uses = 1

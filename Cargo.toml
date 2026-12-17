@@ -1,8 +1,8 @@
 [package]
 name = "pipeseal-zir"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
-description = "Zero-dependency Rust library and CLI unifying .pipe lowering, capability-gated taint-tracked tensor SSA IR (.zir), basic vision ops, Burn 0.22 + PyO3 + C ABI + Wasm workspace codegen, and Kani symbolic proofs"
+description = "Zero-dependency Rust library and CLI unifying .pipe lowering, capability-gated taint-tracked tensor SSA IR (.zir), basic vision ops, static/heterogeneous batching, L2 embeddings, Burn 0.22 + PyO3 + C ABI + Wasm workspace codegen, and Kani symbolic proofs"
 license = "MIT OR Apache-2.0"
 
 [lib]

@@ -124,6 +124,7 @@ pub enum Domain {
     Norm { mean: Vec<f32>, std: Vec<f32> },
     Logits,
     Probs,
+    Embed,
 }
 
 impl fmt::Display for Domain {
@@ -138,6 +139,7 @@ impl fmt::Display for Domain {
             }
             Domain::Logits => write!(f, "Logits"),
             Domain::Probs => write!(f, "Probs"),
+            Domain::Embed => write!(f, "Embed"),
         }
     }
 }
@@ -180,6 +182,7 @@ impl fmt::Display for TensorType {
 pub enum ValueType {
     Tensor(TensorType),
     List { elem: String, len: usize },
+    BatchList { elem: String, batch: usize, len: usize },
 }
 
 impl fmt::Display for ValueType {
@@ -187,6 +190,9 @@ impl fmt::Display for ValueType {
         match self {
             ValueType::Tensor(t) => write!(f, "{}", t),
             ValueType::List { elem, len } => write!(f, "List[{},{}]", elem, len),
+            ValueType::BatchList { elem, batch, len } => {
+                write!(f, "BatchList[{},{},{}]", elem, batch, len)
+            }
         }
     }
 }
@@ -265,6 +271,36 @@ pub fn parse_f32_list(s: &str) -> Result<Vec<f32>, String> {
 
 pub fn parse_value_type(raw: &str) -> Result<ValueType, String> {
     let s = raw.trim();
+    if let Some(inner) = s
+        .strip_prefix("BatchList[")
+        .and_then(|x| x.strip_suffix(']'))
+    {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() != 3 {
+            return Err(format!("malformed BatchList type '{}'; expected BatchList[Elem,N,K]", s));
+        }
+        let elem_name = parts[0].trim();
+        if elem_name.is_empty() {
+            return Err(format!("empty element type in '{}'", s));
+        }
+        let batch: usize = parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid batch size in '{}'", s))?;
+        let len: usize = parts[2]
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid per-item length in '{}'", s))?;
+        if batch == 0 || len == 0 {
+            return Err(format!("BatchList batch and per-item length must be > 0 in '{}'", s));
+        }
+        return Ok(ValueType::BatchList {
+            elem: elem_name.to_string(),
+            batch,
+            len,
+        });
+    }
+
     if let Some(inner) = s.strip_prefix("List[").and_then(|x| x.strip_suffix(']')) {
         let (elem, len_str) = inner
             .split_once(',')
@@ -327,6 +363,7 @@ pub fn parse_value_type(raw: &str) -> Result<ValueType, String> {
         "Unit" => Domain::Unit,
         "Logits" => Domain::Logits,
         "Probs" => Domain::Probs,
+        "Embed" => Domain::Embed,
         other => {
             if let Some(inner) = other.strip_prefix("Norm(").and_then(|x| x.strip_suffix(')')) {
                 let (mean_s, std_s) = inner

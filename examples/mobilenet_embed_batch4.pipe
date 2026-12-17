@@ -1,0 +1,20 @@
+# Static fixed-batch (N=4) L2-normalized embedding pipeline
+model mobilenet_v3_b4 = onnx("fixtures/mobilenetv3_small_b4.onnx"):
+    input:  Tensor[f32, [4, 3, 224, 224], layout=NCHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [4, 1000], layout=NC, domain=Logits]
+
+pipeline embed_batch4(
+    imgs: Tensor[u8, [4, H, W, 3], layout=NHWC, color=RGB, domain=Range(0, 255)]
+) -> Tensor[f32, [4, 1000], layout=NC, domain=Embed]:
+    resized = resize(imgs, height=224, width=224, profile=Pillow12Bilinear)
+    unit = scale_unit(resized)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    nchw = permute(norm, NHWC -> NCHW)
+    logits = mobilenet_v3_b4(nchw)
+    emb = l2_norm(logits, axis=1)
+    clean = sanitize(emb, policy="finite_vec_batch(n=4,dim=1000)")
+    return clean

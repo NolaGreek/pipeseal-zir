@@ -700,6 +700,7 @@ impl PipeParser {
             }
             "Logits" => Ok(Domain::Logits),
             "Probs" => Ok(Domain::Probs),
+            "Embed" => Ok(Domain::Embed),
             _ => Err(Diagnostic::new(
                 "E_PIPE_SYNTAX",
                 line,
@@ -711,6 +712,36 @@ impl PipeParser {
     fn parse_value_type(&mut self) -> Result<ValueType, Diagnostic> {
         let (name, line) = self.expect_ident("type")?;
         match name.as_str() {
+            "BatchList" => {
+                self.expect(&TokenKind::LBracket, "'['")?;
+                let (elem, _) = self.expect_ident("batch list element struct name")?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let bt = self.advance();
+                let batch = match bt.kind {
+                    TokenKind::Int(n) if n > 0 => n as usize,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_PIPE_SYNTAX",
+                            bt.line,
+                            "BatchList batch size must be > 0",
+                        ))
+                    }
+                };
+                self.expect(&TokenKind::Comma, "','")?;
+                let lt = self.advance();
+                let len = match lt.kind {
+                    TokenKind::Int(n) if n > 0 => n as usize,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_PIPE_SYNTAX",
+                            lt.line,
+                            "BatchList per-item length must be > 0",
+                        ))
+                    }
+                };
+                self.expect(&TokenKind::RBracket, "']'")?;
+                Ok(ValueType::BatchList { elem, batch, len })
+            }
             "List" => {
                 self.expect(&TokenKind::LBracket, "'['")?;
                 let (elem, _) = self.expect_ident("list element struct name")?;
@@ -1356,6 +1387,25 @@ impl LowerCtx {
                         self.instructions.push(Instruction {
                             dst: Some(dst.clone()),
                             op: Op::Softmax { src, axis },
+                            line: expr.line,
+                        });
+                        Ok(dst)
+                    }
+                    "l2_norm" => {
+                        if args.is_empty() {
+                            return Err(Diagnostic::new(
+                                "E_PIPE_SYNTAX",
+                                expr.line,
+                                "l2_norm() expects (tensor, axis=N)",
+                            ));
+                        }
+                        let src = self.lower_expr(&args[0].value)?;
+                        let axis =
+                            expr_to_usize(find_arg(args, 1, "axis", "l2_norm", expr.line)?, "axis")?;
+                        let dst = self.alloc_reg();
+                        self.instructions.push(Instruction {
+                            dst: Some(dst.clone()),
+                            op: Op::L2Norm { src, axis },
                             line: expr.line,
                         });
                         Ok(dst)

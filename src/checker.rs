@@ -1,5 +1,5 @@
 use crate::ir::{Op, Program};
-use crate::kernels::{transition_grayscale, transition_swap_channels, DomainTag};
+use crate::kernels::{transition_batch_softmax, transition_grayscale, transition_l2_norm, transition_swap_channels, DomainTag};
 use crate::manifest::{CapKind, CapSpec, HostManifest, RequireTaint};
 use crate::types::{Color, DType, Diagnostic, Dim, Domain, Layout, Taint, TensorType, ValueType};
 use std::collections::BTreeMap;
@@ -224,9 +224,39 @@ pub fn check_program(
                 }
                 let prev = get_reg(&regs, src, line)?;
                 let t = expect_tensor(src, prev, "@resize", line)?;
+                let out_shape = match t.layout {
+                    Layout::Hwc if t.shape.len() == 3 => {
+                        vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()]
+                    }
+                    Layout::Nhwc if t.shape.len() == 4 => {
+                        match t.shape[0] {
+                            Dim::Fixed(n) if n > 0 => vec![
+                                Dim::Fixed(n),
+                                Dim::Fixed(*height),
+                                Dim::Fixed(*width),
+                                t.shape[3].clone(),
+                            ],
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    "E_BAD_ARG",
+                                    line,
+                                    "@resize on NHWC requires a static batch dimension N > 0",
+                                ))
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_TYPE_MISMATCH",
+                            line,
+                            format!(
+                                "@resize(pil12) requires u8 HWC or NHWC (RGB|BGR|Gray):U255, got {}",
+                                t
+                            ),
+                        ))
+                    }
+                };
                 if t.dtype != DType::U8
-                    || t.shape.len() != 3
-                    || t.layout != Layout::Hwc
                     || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
                     || t.domain != Domain::U255
                 {
@@ -234,15 +264,15 @@ pub fn check_program(
                         "E_TYPE_MISMATCH",
                         line,
                         format!(
-                            "@resize(pil12) requires u8[H,W,C]:HWC:(RGB|BGR|Gray):U255, got {}",
+                            "@resize(pil12) requires u8 HWC or NHWC (RGB|BGR|Gray):U255, got {}",
                             t
                         ),
                     ));
                 }
                 let out_ty = ValueType::Tensor(TensorType {
                     dtype: DType::U8,
-                    shape: vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()],
-                    layout: Layout::Hwc,
+                    shape: out_shape,
+                    layout: t.layout,
                     color: t.color,
                     domain: Domain::U255,
                 });
@@ -280,21 +310,41 @@ pub fn check_program(
                         | (DType::F32, Domain::Unit)
                         | (DType::F32, Domain::Norm { .. })
                 );
-                if t.shape.len() != 3
-                    || t.layout != Layout::Hwc
-                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
-                    || !valid_dtype_domain
+                let (h_ax, w_ax) = match t.layout {
+                    Layout::Hwc if t.shape.len() == 3 => (0, 1),
+                    Layout::Nhwc if t.shape.len() == 4 => {
+                        if !matches!(t.shape[0], Dim::Fixed(n) if n > 0) {
+                            return Err(Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                "@center_crop on NHWC requires a static batch dimension N > 0",
+                            ));
+                        }
+                        (1, 2)
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_TYPE_MISMATCH",
+                            line,
+                            format!(
+                                "@center_crop requires HWC or NHWC (RGB|BGR|Gray) tensor in u8:U255 or f32:(Unit|Norm), got {}",
+                                t
+                            ),
+                        ))
+                    }
+                };
+                if !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray) || !valid_dtype_domain
                 {
                     return Err(Diagnostic::new(
                         "E_TYPE_MISMATCH",
                         line,
                         format!(
-                            "@center_crop requires HWC (RGB|BGR|Gray) tensor in u8:U255 or f32:(Unit|Norm), got {}",
+                            "@center_crop requires HWC or NHWC (RGB|BGR|Gray) tensor in u8:U255 or f32:(Unit|Norm), got {}",
                             t
                         ),
                     ));
                 }
-                if let Dim::Fixed(in_h) = t.shape[0] {
+                if let Dim::Fixed(in_h) = t.shape[h_ax] {
                     if *height > in_h {
                         return Err(Diagnostic::new(
                             "E_BAD_ARG",
@@ -306,7 +356,7 @@ pub fn check_program(
                         ));
                     }
                 }
-                if let Dim::Fixed(in_w) = t.shape[1] {
+                if let Dim::Fixed(in_w) = t.shape[w_ax] {
                     if *width > in_w {
                         return Err(Diagnostic::new(
                             "E_BAD_ARG",
@@ -319,7 +369,8 @@ pub fn check_program(
                     }
                 }
                 let mut next = t.clone();
-                next.shape = vec![Dim::Fixed(*height), Dim::Fixed(*width), t.shape[2].clone()];
+                next.shape[h_ax] = Dim::Fixed(*height);
+                next.shape[w_ax] = Dim::Fixed(*width);
                 let out_ty = ValueType::Tensor(next);
                 let taint = prev.taint;
                 let dst = inst.dst.clone().unwrap();
@@ -356,14 +407,31 @@ pub fn check_program(
                         format!("@pad requires u8 tensor in U255 domain, got {}", t),
                     ));
                 }
-                if t.shape.len() != 3
-                    || t.layout != Layout::Hwc
-                    || !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray)
-                {
+                let (h_ax, w_ax) = match t.layout {
+                    Layout::Hwc if t.shape.len() == 3 => (0, 1),
+                    Layout::Nhwc if t.shape.len() == 4 => {
+                        if !matches!(t.shape[0], Dim::Fixed(n) if n > 0) {
+                            return Err(Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                "@pad on NHWC requires a static batch dimension N > 0",
+                            ));
+                        }
+                        (1, 2)
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E_TYPE_MISMATCH",
+                            line,
+                            format!("@pad requires u8 HWC or NHWC (RGB|BGR|Gray):U255, got {}", t),
+                        ))
+                    }
+                };
+                if !matches!(t.color, Color::Rgb | Color::Bgr | Color::Gray) {
                     return Err(Diagnostic::new(
                         "E_TYPE_MISMATCH",
                         line,
-                        format!("@pad requires u8[H,W,C]:HWC:(RGB|BGR|Gray):U255, got {}", t),
+                        format!("@pad requires u8 HWC or NHWC (RGB|BGR|Gray):U255, got {}", t),
                     ));
                 }
                 let pad_h = top.checked_add(*bottom).ok_or_else(|| {
@@ -372,7 +440,7 @@ pub fn check_program(
                 let pad_w = left.checked_add(*right).ok_or_else(|| {
                     Diagnostic::new("E_BAD_ARG", line, "@pad left + right overflows usize")
                 })?;
-                let new_h = match &t.shape[0] {
+                let new_h = match &t.shape[h_ax] {
                     Dim::Fixed(h) => {
                         let sum = h.checked_add(pad_h).ok_or_else(|| {
                             Diagnostic::new(
@@ -385,7 +453,7 @@ pub fn check_program(
                     }
                     Dim::Sym(s) => Dim::Sym(s.clone()),
                 };
-                let new_w = match &t.shape[1] {
+                let new_w = match &t.shape[w_ax] {
                     Dim::Fixed(w) => {
                         let sum = w.checked_add(pad_w).ok_or_else(|| {
                             Diagnostic::new(
@@ -399,7 +467,8 @@ pub fn check_program(
                     Dim::Sym(s) => Dim::Sym(s.clone()),
                 };
                 let mut next = t.clone();
-                next.shape = vec![new_h, new_w, t.shape[2].clone()];
+                next.shape[h_ax] = new_h;
+                next.shape[w_ax] = new_w;
                 let out_ty = ValueType::Tensor(next);
                 let taint = prev.taint;
                 let dst = inst.dst.clone().unwrap();
@@ -432,11 +501,21 @@ pub fn check_program(
                         format!("@grayscale requires u8 tensor in U255 domain, got {}", t),
                     ));
                 }
-                if t.shape.len() != 3 || !matches!(t.layout, Layout::Hwc | Layout::Chw) {
+                let valid_layout = match t.layout {
+                    Layout::Hwc | Layout::Chw => t.shape.len() == 3,
+                    Layout::Nhwc | Layout::Nchw => {
+                        t.shape.len() == 4 && matches!(t.shape[0], Dim::Fixed(n) if n > 0)
+                    }
+                    _ => false,
+                };
+                if !valid_layout {
                     return Err(Diagnostic::new(
                         "E_LAYOUT_MISMATCH",
                         line,
-                        format!("@grayscale requires rank-3 HWC or CHW tensor, got {}", t),
+                        format!(
+                            "@grayscale requires HWC/CHW or static-batch NHWC/NCHW tensor, got {}",
+                            t
+                        ),
                     ));
                 }
                 let out_color =
@@ -480,12 +559,19 @@ pub fn check_program(
             Op::SwapChannels { src, from, to } => {
                 let prev = get_reg(&regs, src, line)?;
                 let t = expect_tensor(src, prev, "@swap_channels", line)?;
-                if t.shape.len() != 3 || !matches!(t.layout, Layout::Hwc | Layout::Chw) {
+                let valid_layout = match t.layout {
+                    Layout::Hwc | Layout::Chw => t.shape.len() == 3,
+                    Layout::Nhwc | Layout::Nchw => {
+                        t.shape.len() == 4 && matches!(t.shape[0], Dim::Fixed(n) if n > 0)
+                    }
+                    _ => false,
+                };
+                if !valid_layout {
                     return Err(Diagnostic::new(
                         "E_LAYOUT_MISMATCH",
                         line,
                         format!(
-                            "@swap_channels requires rank-3 HWC or CHW tensor, got {}",
+                            "@swap_channels requires HWC/CHW or static-batch NHWC/NCHW tensor, got {}",
                             t
                         ),
                     ));
@@ -843,10 +929,18 @@ pub fn check_program(
             Op::Softmax { src, axis } => {
                 let prev = get_reg(&regs, src, line)?;
                 let t = expect_tensor(src, prev, "@softmax", line)?;
-                if t.dtype != DType::F32
-                    || t.shape.len() != 1
-                    || *axis != 0
-                    || t.domain != Domain::Logits
+                let batch_size = match t.shape.first() {
+                    Some(Dim::Fixed(n)) => *n,
+                    _ => 0,
+                };
+                if transition_batch_softmax(
+                    t.dtype,
+                    DomainTag::of(&t.domain),
+                    t.shape.len(),
+                    *axis,
+                    batch_size,
+                )
+                .is_none()
                 {
                     let help = if t.shape.len() > 1 && t.shape.first() == Some(&Dim::Fixed(1)) {
                         format!(
@@ -858,15 +952,20 @@ pub fn check_program(
                             "use axis 0 for rank-1 tensors (e.g. '@softmax {} 0')",
                             src
                         )
+                    } else if t.shape.len() == 2 && batch_size > 1 && *axis != 1 {
+                        format!(
+                            "use axis 1 for batched NC tensors (e.g. '@softmax {} 1')",
+                            src
+                        )
                     } else {
-                        "ensure input is a rank-1 f32 Logits tensor (use '@sq <reg> 0' if batched) and pass axis 0".to_string()
+                        "ensure input is rank-1 f32 Logits (axis 0) or static-batch N>1 rank-2 NC f32 Logits (axis 1)".to_string()
                     };
                     return Err(Diagnostic::new(
                         "E_DOMAIN_MISMATCH",
                         line,
                         format!(
-                            "@softmax(axis=0) requires rank-1 f32 Logits tensor, got {}",
-                            t
+                            "@softmax(axis={}) requires rank-1 f32 Logits (axis=0) or static-batch N>1 NC f32 Logits (axis=1), got {}",
+                            axis, t
                         ),
                     )
                     .with_help(help));
@@ -892,16 +991,61 @@ pub fn check_program(
                     },
                 );
             }
-            Op::TopK { src, k } => {
+            Op::L2Norm { src, axis } => {
                 let prev = get_reg(&regs, src, line)?;
-                let t = expect_tensor(src, prev, "@topk", line)?;
-                if t.shape.len() != 1 || t.domain != Domain::Probs {
+                let t = expect_tensor(src, prev, "@l2_norm", line)?;
+                if transition_l2_norm(t.dtype, DomainTag::of(&t.domain)).is_none() {
                     return Err(Diagnostic::new(
                         "E_DOMAIN_MISMATCH",
                         line,
-                        format!("@topk requires rank-1 Probs tensor, got {}", t),
+                        format!(
+                            "@l2_norm requires f32 tensor in Logits or Embed domain, got {}",
+                            t
+                        ),
                     ));
                 }
+                let valid_shape_axis = match (t.layout, t.shape.len(), *axis) {
+                    (Layout::C, 1, 0) => matches!(t.shape[0], Dim::Fixed(d) if d > 0),
+                    (Layout::Nc, 2, 1) => {
+                        matches!(t.shape[0], Dim::Fixed(n) if n > 0)
+                            && matches!(t.shape[1], Dim::Fixed(d) if d > 0)
+                    }
+                    _ => false,
+                };
+                if !valid_shape_axis {
+                    return Err(Diagnostic::new(
+                        "E_LAYOUT_MISMATCH",
+                        line,
+                        format!(
+                            "@l2_norm(axis={}) requires static f32[D]:C (axis=0) or f32[N,D]:NC (axis=1), got {}",
+                            axis, t
+                        ),
+                    ));
+                }
+                let mut next = t.clone();
+                next.domain = Domain::Embed;
+                let out_ty = ValueType::Tensor(next);
+                let taint = prev.taint;
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{} = @l2_norm {} {}", dst, src, axis),
+                    ty: out_ty.clone(),
+                    taint,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: out_ty,
+                        taint,
+                        sanitized_by: None,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::TopK { src, k } => {
+                let prev = get_reg(&regs, src, line)?;
+                let t = expect_tensor(src, prev, "@topk", line)?;
                 if *k == 0 {
                     return Err(Diagnostic::new(
                         "E_BAD_ARG",
@@ -909,18 +1053,58 @@ pub fn check_program(
                         "@topk k must be greater than 0",
                     ));
                 }
-                if let Dim::Fixed(n) = t.shape[0] {
-                    if *k > n {
-                        return Err(Diagnostic::new(
-                            "E_BAD_ARG",
-                            line,
-                            format!("@topk k={} exceeds vector length {}", k, n),
-                        ));
+                let out_ty = if t.shape.len() == 1 && t.domain == Domain::Probs {
+                    if let Dim::Fixed(n) = t.shape[0] {
+                        if *k > n {
+                            return Err(Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                format!("@topk k={} exceeds vector length {}", k, n),
+                            ));
+                        }
                     }
-                }
-                let out_ty = ValueType::List {
-                    elem: "Prediction".to_string(),
-                    len: *k,
+                    ValueType::List {
+                        elem: "Prediction".to_string(),
+                        len: *k,
+                    }
+                } else if t.shape.len() == 2 && t.layout == Layout::Nc && t.domain == Domain::Probs
+                {
+                    let batch = match t.shape[0] {
+                        Dim::Fixed(n) if n > 1 => n,
+                        _ => {
+                            return Err(Diagnostic::new(
+                                "E_DOMAIN_MISMATCH",
+                                line,
+                                format!(
+                                    "@topk on NC requires static batch N > 1 (use @sq 0 for N=1), got {}",
+                                    t
+                                ),
+                            ))
+                        }
+                    };
+                    if let Dim::Fixed(classes) = t.shape[1] {
+                        if *k > classes {
+                            return Err(Diagnostic::new(
+                                "E_BAD_ARG",
+                                line,
+                                format!("@topk k={} exceeds class count {}", k, classes),
+                            ));
+                        }
+                    }
+                    ValueType::BatchList {
+                        elem: "Prediction".to_string(),
+                        batch,
+                        len: *k,
+                    }
+                } else {
+                    return Err(Diagnostic::new(
+                        "E_DOMAIN_MISMATCH",
+                        line,
+                        format!(
+                            "@topk requires rank-1 C Probs or static-batch N>1 NC Probs tensor, got {}",
+                            t
+                        ),
+                    ));
                 };
                 let taint = prev.taint;
                 let dst = inst.dst.clone().unwrap();

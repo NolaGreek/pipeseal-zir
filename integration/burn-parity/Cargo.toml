@@ -1,6 +1,6 @@
 [package]
 name = "zir-burn-parity"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Isolated Burn 0.22 MobileNetV3-Small parity and runtime sanitizer harness for pipeseal-zir emit-rs"
 license = "MIT OR Apache-2.0"

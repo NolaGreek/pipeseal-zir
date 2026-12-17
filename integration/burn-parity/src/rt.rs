@@ -926,3 +926,871 @@ pub fn perm_chw_to_hwc_u8(
     }
     Ok(out)
 }
+
+// ============================================================================
+// v0.5.0 Additive Static-Batch (NHWC/NCHW/NC) and L2-Embedding Runtime Helpers
+// All single-image helpers above remain unmodified for bit-exact parity.
+// ============================================================================
+
+#[allow(dead_code)]
+pub fn read_batch_image_u8(
+    bytes: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 || height == 0 || width == 0 || channels == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = batch
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if bytes.len() != expected {
+        return Err(PipelineError::InputLength {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    Ok(bytes.to_vec())
+}
+
+#[allow(dead_code)]
+pub fn resize_pil12_rgb_batch(
+    rgb: &[u8],
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if rgb.len() != expected {
+        return Err(PipelineError::InputLength {
+            expected,
+            actual: rgb.len(),
+        });
+    }
+    let out_frame = out_h
+        .checked_mul(out_w)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_total = batch
+        .checked_mul(out_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for b in 0..batch {
+        let start = b * in_frame;
+        let resized = resize_pil12_rgb(&rgb[start..start + in_frame], in_h, in_w, out_h, out_w)?;
+        out.extend_from_slice(&resized);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn resize_pil12_gray_batch(
+    gray: &[u8],
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = in_h
+        .checked_mul(in_w)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if gray.len() != expected {
+        return Err(PipelineError::InputLength {
+            expected,
+            actual: gray.len(),
+        });
+    }
+    let out_frame = out_h
+        .checked_mul(out_w)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_total = batch
+        .checked_mul(out_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for b in 0..batch {
+        let start = b * in_frame;
+        let resized = resize_pil12_gray(&gray[start..start + in_frame], in_h, in_w, out_h, out_w)?;
+        out.extend_from_slice(&resized);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn center_crop_nhwc_u8(
+    src: &[u8],
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_frame = out_h
+        .checked_mul(out_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_total = batch
+        .checked_mul(out_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for b in 0..batch {
+        let start = b * in_frame;
+        let cropped = center_crop_hwc_u8(
+            &src[start..start + in_frame],
+            in_h,
+            in_w,
+            channels,
+            out_h,
+            out_w,
+        )?;
+        out.extend_from_slice(&cropped);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn center_crop_nhwc_f32(
+    src: &[f32],
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_frame = out_h
+        .checked_mul(out_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let out_total = batch
+        .checked_mul(out_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_total);
+    for b in 0..batch {
+        let start = b * in_frame;
+        let cropped = center_crop_hwc_f32(
+            &src[start..start + in_frame],
+            in_h,
+            in_w,
+            channels,
+            out_h,
+            out_w,
+        )?;
+        out.extend_from_slice(&cropped);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn pad_nhwc_u8(
+    src: &[u8],
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    channels: usize,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+    value: u8,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = in_h
+        .checked_mul(in_w)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::new();
+    for b in 0..batch {
+        let start = b * in_frame;
+        let padded = pad_hwc_u8(
+            &src[start..start + in_frame],
+            in_h,
+            in_w,
+            channels,
+            top,
+            bottom,
+            left,
+            right,
+            value,
+        )?;
+        out.extend_from_slice(&padded);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_nhwc_rgb_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(batch * height * width);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&grayscale_hwc_rgb_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_nhwc_bgr_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(batch * height * width);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&grayscale_hwc_bgr_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_nchw_rgb_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(batch * height * width);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&grayscale_chw_rgb_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn grayscale_nchw_bgr_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(batch * height * width);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&grayscale_chw_bgr_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_nhwc_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&swap_channels_hwc_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_nhwc_f32(
+    src: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&swap_channels_hwc_f32(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_nchw_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&swap_channels_chw_u8(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn swap_channels_nchw_f32(
+    src: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let in_frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(in_frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * in_frame;
+        out.extend_from_slice(&swap_channels_chw_f32(&src[start..start + in_frame], height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn norm_nhwc(src: &[f32], mean: [f32; 3], std: [f32; 3]) -> Result<Vec<f32>, PipelineError> {
+    norm_hwc(src, mean, std)
+}
+
+#[allow(dead_code)]
+pub fn norm_nhwc_c1(src: &[f32], mean: [f32; 1], std: [f32; 1]) -> Result<Vec<f32>, PipelineError> {
+    norm_hwc_c1(src, mean, std)
+}
+
+#[allow(dead_code)]
+pub fn norm_nchw(
+    src: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&norm_chw(&src[start..start + frame], height, width, mean, std)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn norm_nchw_c1(
+    src: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+    mean: [f32; 1],
+    std: [f32; 1],
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&norm_chw_c1(&src[start..start + frame], height, width, mean, std)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_nhwc_to_nchw(
+    src: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&perm_hwc_to_chw(&src[start..start + frame], height, width, channels)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_nhwc_to_nchw_u8(
+    src: &[u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&perm_hwc_to_chw_u8(
+            &src[start..start + frame],
+            height,
+            width,
+            channels,
+        )?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_nchw_to_nhwc(
+    src: &[f32],
+    batch: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&perm_chw_to_hwc(&src[start..start + frame], channels, height, width)?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn perm_nchw_to_nhwc_u8(
+    src: &[u8],
+    batch: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>, PipelineError> {
+    if batch == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let frame = height
+        .checked_mul(width)
+        .and_then(|p| p.checked_mul(channels))
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let expected = batch
+        .checked_mul(frame)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if src.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * frame;
+        out.extend_from_slice(&perm_chw_to_hwc_u8(
+            &src[start..start + frame],
+            channels,
+            height,
+            width,
+        )?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn tensor_nc_to_flat(
+    tensor: Tensor<2>,
+    expected_batch: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    let [batch, cols] = tensor.dims();
+    if batch != expected_batch || batch == 0 || cols == 0 {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let expected = batch
+        .checked_mul(cols)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let values = tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|_| PipelineError::TensorRead)?;
+    if values.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    Ok(values)
+}
+
+#[allow(dead_code)]
+pub fn softmax_nc(
+    logits: &[f32],
+    batch: usize,
+    classes: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 || classes == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = batch
+        .checked_mul(classes)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if logits.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * classes;
+        out.extend_from_slice(&softmax_1d(&logits[start..start + classes])?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn topk_nc(
+    probs: &[f32],
+    batch: usize,
+    classes: usize,
+    k: usize,
+) -> Result<Vec<Prediction>, PipelineError> {
+    if batch == 0 || classes == 0 || k == 0 || k > classes {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let expected = batch
+        .checked_mul(classes)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if probs.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let out_len = batch
+        .checked_mul(k)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    let mut out = Vec::with_capacity(out_len);
+    for b in 0..batch {
+        let start = b * classes;
+        out.extend_from_slice(&topk(&probs[start..start + classes], k)?);
+    }
+    Ok(out)
+}
+
+/// Non-panicking runtime sanitizer corresponding to
+/// `@sanitize %reg topk_bounds_batch(n=N,k=K,classes=C)`.
+#[allow(dead_code)]
+pub fn sanitize_topk_bounds_batch(
+    preds: Vec<Prediction>,
+    batch: usize,
+    k: usize,
+    classes: usize,
+) -> Result<Vec<Prediction>, PipelineError> {
+    if batch == 0 || k == 0 || classes == 0 || k > classes {
+        return Err(PipelineError::SanitizerViolation(
+            "invalid batch topk sanitizer bounds",
+        ));
+    }
+    let expected = batch.checked_mul(k).ok_or(PipelineError::SanitizerViolation(
+        "batch topk size overflow",
+    ))?;
+    if preds.len() != expected {
+        return Err(PipelineError::SanitizerViolation(
+            "batched prediction count does not match n * k",
+        ));
+    }
+    for row in 0..batch {
+        let slice = &preds[row * k..(row + 1) * k];
+        let mut prev_score: Option<f32> = None;
+        for p in slice {
+            if (p.class_id as usize) >= classes {
+                return Err(PipelineError::SanitizerViolation(
+                    "class_id out of allowed bounds",
+                ));
+            }
+            if !p.score.is_finite() {
+                return Err(PipelineError::SanitizerViolation(
+                    "non-finite prediction score",
+                ));
+            }
+            if p.score < 0.0 || p.score > 1.0 {
+                return Err(PipelineError::SanitizerViolation(
+                    "prediction score outside [0.0, 1.0]",
+                ));
+            }
+            if let Some(prev) = prev_score {
+                if p.score > prev {
+                    return Err(PipelineError::SanitizerViolation(
+                        "predictions are not sorted in descending score order",
+                    ));
+                }
+            }
+            prev_score = Some(p.score);
+        }
+    }
+    Ok(preds)
+}
+
+/// L2 normalization matching `torch.nn.functional.normalize(x, p=2, eps=1e-12)`:
+/// accumulates squared norm in `f64` (preventing intermediate `f32` overflow on large finite
+/// values) and returns exact zeros on an all-zero input vector.
+#[allow(dead_code)]
+pub fn l2_norm_1d(vals: &[f32]) -> Result<Vec<f32>, PipelineError> {
+    if vals.is_empty() {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut sum_sq: f64 = 0.0;
+    for &x in vals {
+        if !x.is_finite() {
+            return Err(PipelineError::NonFiniteValues);
+        }
+        let xd = x as f64;
+        sum_sq += xd * xd;
+    }
+    if sum_sq == 0.0 {
+        return Ok(vec![0.0_f32; vals.len()]);
+    }
+    const EPS_SQ: f64 = 1e-24; // (1e-12_f64)^2
+    let denom = libm::sqrt(if sum_sq > EPS_SQ { sum_sq } else { EPS_SQ });
+    let mut out = Vec::with_capacity(vals.len());
+    for &x in vals {
+        let normed = ((x as f64) / denom) as f32;
+        if !normed.is_finite() {
+            return Err(PipelineError::NonFiniteValues);
+        }
+        out.push(normed);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn l2_norm_nc(vals: &[f32], batch: usize, dim: usize) -> Result<Vec<f32>, PipelineError> {
+    if batch == 0 || dim == 0 {
+        return Err(PipelineError::InvalidDimensions);
+    }
+    let expected = batch
+        .checked_mul(dim)
+        .ok_or(PipelineError::InvalidDimensions)?;
+    if vals.len() != expected {
+        return Err(PipelineError::ShapeMismatch);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for b in 0..batch {
+        let start = b * dim;
+        out.extend_from_slice(&l2_norm_1d(&vals[start..start + dim])?);
+    }
+    Ok(out)
+}
+
+/// Non-panicking runtime sanitizer corresponding to `finite_vec(dim=D)` and
+/// `finite_vec_batch(n=N,dim=D)`.
+#[allow(dead_code)]
+pub fn sanitize_finite_vec(
+    vals: Vec<f32>,
+    expected_len: usize,
+) -> Result<Vec<f32>, PipelineError> {
+    if expected_len == 0 || vals.len() != expected_len {
+        return Err(PipelineError::SanitizerViolation(
+            "embedding vector length does not match expected dimension",
+        ));
+    }
+    for &v in &vals {
+        if !v.is_finite() {
+            return Err(PipelineError::SanitizerViolation(
+                "non-finite value in embedding vector",
+            ));
+        }
+    }
+    Ok(vals)
+}

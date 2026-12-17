@@ -2,17 +2,21 @@ use burn_onnx::{LoadStrategy, ModelGen};
 use std::path::Path;
 
 fn main() {
-    let onnx_path = Path::new("fixtures/mobilenetv3_small.onnx");
-    println!("cargo:rerun-if-changed={}", onnx_path.display());
-    if !onnx_path.exists() {
+    let single_onnx = Path::new("fixtures/mobilenetv3_small.onnx");
+    let batch4_onnx = Path::new("fixtures/mobilenetv3_small_b4.onnx");
+    println!("cargo:rerun-if-changed={}", single_onnx.display());
+    println!("cargo:rerun-if-changed={}", batch4_onnx.display());
+    if !single_onnx.exists() || !batch4_onnx.exists() {
         panic!(
-            "missing {}; run `python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures` first",
-            onnx_path.display()
+            "missing ONNX fixtures ({} / {}); run `python3 scripts/export_and_golden.py --out-dir integration/burn-parity/fixtures` first",
+            single_onnx.display(),
+            batch4_onnx.display()
         );
     }
 
     ModelGen::new()
-        .input(onnx_path.to_str().expect("valid utf-8 path"))
+        .input(single_onnx.to_str().expect("valid utf-8 path"))
+        .input(batch4_onnx.to_str().expect("valid utf-8 path"))
         .out_dir("model/")
         .load_strategy(LoadStrategy::Bytes)
         .run_from_script();

@@ -1,0 +1,22 @@
+# Single-image L2-normalized embedding pipeline returning sanitized finite_vec(dim=1000)
+model mobilenet_v3 = onnx("fixtures/mobilenetv3_small.onnx"):
+    input:  Tensor[f32, [1, 3, 224, 224], layout=NCHW, color=RGB, domain=Normalized((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    output: Tensor[f32, [1, 1000], layout=NC, domain=Logits]
+
+pipeline embed_image(
+    img: Image[u8, [H, W, 3], layout=HWC, color=RGB, domain=Range(0, 255)]
+) -> Tensor[f32, [1000], layout=C, domain=Embed]:
+    resized = resize(img, height=224, width=224, profile=Pillow12Bilinear)
+    unit = scale_unit(resized)
+    norm = normalize(
+        unit,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    )
+    chw = permute(norm, HWC -> CHW)
+    batch = unsqueeze(chw, axis=0)
+    logits = mobilenet_v3(batch)
+    squeezed = squeeze(logits, axis=0)
+    emb = l2_norm(squeezed, axis=0)
+    clean = sanitize(emb, policy="finite_vec(dim=1000)")
+    return clean

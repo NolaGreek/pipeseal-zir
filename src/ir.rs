@@ -68,6 +68,10 @@ pub enum Op {
         src: String,
         axis: usize,
     },
+    L2Norm {
+        src: String,
+        axis: usize,
+    },
     TopK {
         src: String,
         k: usize,
@@ -343,6 +347,13 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
                 axis: parse_usize(&args[1], "axis", line)?,
             })
         }
+        "@l2_norm" => {
+            expect_arity(op_name, args, 2, line)?;
+            Ok(Op::L2Norm {
+                src: validate_reg_id(&args[0], line)?,
+                axis: parse_usize(&args[1], "axis", line)?,
+            })
+        }
         "@topk" => {
             expect_arity(op_name, args, 2, line)?;
             Ok(Op::TopK {
@@ -370,7 +381,7 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0.4 opcodes: @read, @resize, @center_crop, @pad, @grayscale, @swap_channels, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @topk, @sanitize, @emit",
+            "allowed v0.5 opcodes: @read, @resize, @center_crop, @pad, @grayscale, @swap_channels, @scale_u8, @norm, @perm, @unsq, @infer, @sq, @softmax, @l2_norm, @topk, @sanitize, @emit",
         )),
     }
 }
@@ -540,6 +551,7 @@ pub fn format_ir_program(prog: &Program) -> String {
             Op::Infer { cap_id, src } => out.push_str(&format!("@infer {} {}\n", cap_id, src)),
             Op::Sq { src, axis } => out.push_str(&format!("@sq {} {}\n", src, axis)),
             Op::Softmax { src, axis } => out.push_str(&format!("@softmax {} {}\n", src, axis)),
+            Op::L2Norm { src, axis } => out.push_str(&format!("@l2_norm {} {}\n", src, axis)),
             Op::TopK { src, k } => out.push_str(&format!("@topk {} {}\n", src, k)),
             Op::Sanitize { src, policy_id } => {
                 out.push_str(&format!("@sanitize {} {}\n", src, policy_id))

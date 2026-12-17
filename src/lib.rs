@@ -87,15 +87,21 @@ pub mod workspace;
 mod proofs;
 
 pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState};
-pub use codegen::{emit_rust, parse_topk_bounds_policy};
+pub use codegen::{
+    classify_sink_output, emit_rust, parse_finite_vec_batch_policy, parse_finite_vec_policy,
+    parse_topk_bounds_batch_policy, parse_topk_bounds_policy, OutputKind,
+};
 pub use ir::{format_ir_program, parse_ir, CapUse, Instruction, Op, Program};
 pub use kernels::{
-    bgr_to_gray_bt601_u8, checked_add_dim, checked_center_crop_offsets, checked_chw_index,
-    checked_class_id_u32, checked_hwc_index, checked_image_byte_len, checked_pad_dims, clip8,
-    color_expected_channels, rgb_to_gray_bt601_u8, sink_allows_taint, transition_grayscale,
+    bgr_to_gray_bt601_u8, checked_add_dim, checked_batch_image_byte_len, checked_batch_slice_range,
+    checked_center_crop_offsets, checked_chw_index, checked_class_id_u32, checked_hwc_index,
+    checked_image_byte_len, checked_pad_dims, clip8, color_expected_channels, rgb_to_gray_bt601_u8,
+    sink_allows_taint, transition_batch_softmax, transition_grayscale, transition_l2_norm,
     transition_norm, transition_scale_u8, transition_softmax, transition_swap_channels,
-    transition_topk_allows, validate_topk_bounds_slice, validate_topk_policy_params, DomainTag,
-    PRECISION_BITS,
+    transition_topk_allows, validate_finite_vec_batch_policy_params,
+    validate_finite_vec_policy_params, validate_finite_vec_slice,
+    validate_topk_batch_policy_params, validate_topk_bounds_batch_slice,
+    validate_topk_bounds_slice, validate_topk_policy_params, DomainTag, PRECISION_BITS,
 };
 pub use manifest::{parse_manifest, CapKind, CapSpec, HostManifest, RequireTaint};
 pub use pipe::{lower_pipe_to_ir, PipeMeta};
@@ -965,5 +971,140 @@ use $s0:  cap.sink.top5_clean
             emit_rust_source(u8_unsq, u8_model_manifest).unwrap_err().code,
             "E_CODEGEN_UNSUPPORTED"
         );
+    }
+
+    const BATCH4_MANIFEST: &str = include_str!("../examples/batch4_host.toml");
+    const BATCH4_PIPE: &str = include_str!("../examples/mobilenet_batch4.pipe");
+    const BATCH4_ZIR: &str = include_str!("../examples/mobilenet_batch4.zir");
+    const EMBED_MANIFEST: &str = include_str!("../examples/embed_host.toml");
+    const EMBED_PIPE: &str = include_str!("../examples/mobilenet_embed.pipe");
+    const EMBED_BATCH4_MANIFEST: &str = include_str!("../examples/embed_batch4_host.toml");
+    const EMBED_BATCH4_PIPE: &str = include_str!("../examples/mobilenet_embed_batch4.pipe");
+
+    #[test]
+    fn static_batch4_pipe_and_zir_lower_and_emit_identically() {
+        let lowered = lower_pipe_source(BATCH4_PIPE, BATCH4_MANIFEST).unwrap();
+        let rs_pipe = emit_rust_for_input(BATCH4_PIPE, BATCH4_MANIFEST, true).unwrap();
+        let rs_zir = emit_rust_source(BATCH4_ZIR, BATCH4_MANIFEST).unwrap();
+        let rs_lowered = emit_rust_source(&lowered, BATCH4_MANIFEST).unwrap();
+        assert_eq!(rs_pipe, rs_zir);
+        assert_eq!(rs_lowered, rs_zir);
+        assert!(rs_pipe.contains("pub const BATCH_SIZE: usize = 4;"));
+        assert!(rs_pipe.contains("rt::read_batch_image_u8(rgb_u8, 4, height, width, 3)?"));
+        assert!(rs_pipe.contains("rt::resize_pil12_rgb_batch(&r_0, 4, height, width, 224, 224)?"));
+        assert!(rs_pipe.contains("rt::perm_nhwc_to_nchw(&r_3, 4, 224, 224, 3)?"));
+        assert!(rs_pipe.contains("rt::softmax_nc(&rt::tensor_nc_to_flat(r_5, 4)?, 4, 1000)?"));
+        assert!(rs_pipe.contains("rt::topk_nc(&r_6, 4, 1000, 5)?"));
+        assert!(rs_pipe.contains("rt::sanitize_topk_bounds_batch(r_7, 4, 5, 1000)?"));
+        assert!(!rs_pipe.contains("pub fn run_batch("));
+        assert!(!rs_pipe.contains(".clone()"));
+    }
+
+    #[test]
+    fn batch_list_type_is_statically_distinct_from_flat_list_of_equal_total_len() {
+        // BatchList[Prediction,4,5] (total 20) MUST NOT satisfy a List[Prediction,20] sink!
+        let flat_20_manifest = BATCH4_MANIFEST.replace("BatchList[Prediction,4,5]", "List[Prediction,20]");
+        let err = verify_source(BATCH4_ZIR, &flat_20_manifest).unwrap_err();
+        assert_eq!(err.code, "E_TYPE_MISMATCH");
+
+        // BatchList[Prediction,2,10] (total 20) MUST NOT satisfy BatchList[Prediction,4,5]!
+        let wrong_shape_manifest =
+            BATCH4_MANIFEST.replace("BatchList[Prediction,4,5]", "BatchList[Prediction,2,10]");
+        let err2 = verify_source(BATCH4_ZIR, &wrong_shape_manifest).unwrap_err();
+        assert_eq!(err2.code, "E_TYPE_MISMATCH");
+
+        // Unsanitized static batch fails honestly with E_TAINT_LEAK
+        let unsanitized = BATCH4_ZIR
+            .replace("%8 = @sanitize %7 topk_bounds_batch(n=4,k=5,classes=1000)\n", "")
+            .replace("@emit     $s0 %8", "@emit     $s0 %7");
+        assert_eq!(
+            verify_source(&unsanitized, BATCH4_MANIFEST).unwrap_err().code,
+            "E_TAINT_LEAK"
+        );
+    }
+
+    #[test]
+    fn single_image_workspace_emits_heterogeneous_run_batch_across_all_4_targets() {
+        let ws = emit_workspace_for_input(VALID_PIPE, HOST_MANIFEST, true, None, None).unwrap();
+        let gen = &ws.files["core/src/generated.rs"];
+        let py = &ws.files["bindings/python/src/lib.rs"];
+        let wasm = &ws.files["bindings/wasm/src/lib.rs"];
+        let c = &ws.files["bindings/c/src/lib.rs"];
+
+        assert!(gen.contains("pub fn run_batch("));
+        assert!(py.contains("use pyo3::types::PyBytes;"));
+        assert!(py.contains("fn run_batch("));
+        assert!(py.contains("b.as_bytes()"));
+        assert!(wasm.contains("pub fn run_batch("));
+        assert!(c.contains("classify_session_run_batch"));
+        assert!(c.contains("catch_unwind"));
+    }
+
+    #[test]
+    fn embedding_single_and_batch4_pipelines_verify_and_emit_f32_target_bindings() {
+        let ws_single =
+            emit_workspace_for_input(EMBED_PIPE, EMBED_MANIFEST, true, None, None).unwrap();
+        let gen = &ws_single.files["core/src/generated.rs"];
+        let py = &ws_single.files["bindings/python/src/lib.rs"];
+        let wasm = &ws_single.files["bindings/wasm/src/lib.rs"];
+        let c = &ws_single.files["bindings/c/src/lib.rs"];
+
+        assert!(gen.contains("-> Result<Vec<f32>, PipelineError>"));
+        assert!(gen.contains("rt::l2_norm_1d(&r_7)?"));
+        assert!(gen.contains("rt::sanitize_finite_vec(r_8, 1000)?"));
+        assert!(gen.contains("pub fn run_batch("));
+        assert!(py.contains("-> PyResult<Vec<f32>>"));
+        assert!(wasm.contains("-> Result<Vec<f32>, JsValue>"));
+        assert!(!wasm.contains("JsPrediction"));
+        assert!(c.contains("out_buf: *mut f32"));
+        assert!(c.contains("embed_image_session_run_batch"));
+
+        let ws_b4 =
+            emit_workspace_for_input(EMBED_BATCH4_PIPE, EMBED_BATCH4_MANIFEST, true, None, None)
+                .unwrap();
+        let gen_b4 = &ws_b4.files["core/src/generated.rs"];
+        assert!(gen_b4.contains("pub const BATCH_SIZE: usize = 4;"));
+        assert!(gen_b4.contains("rt::l2_norm_nc(&rt::tensor_nc_to_flat(r_5, 4)?, 4, 1000)?"));
+        assert!(gen_b4.contains("rt::sanitize_finite_vec(r_6, 4000)?"));
+        assert!(!gen_b4.contains("pub fn run_batch("));
+    }
+
+    #[test]
+    fn embedding_rejects_unsanitized_clean_sink_and_wrong_domain_l2_norm() {
+        let unsanitized = EMBED_PIPE
+            .replace("    clean = sanitize(emb, policy=\"finite_vec(dim=1000)\")\n", "")
+            .replace("    return clean", "    return emb");
+        assert_eq!(
+            verify_input(&unsanitized, EMBED_MANIFEST, true).unwrap_err().code,
+            "E_TAINT_LEAK"
+        );
+
+        // l2_norm rejects Probs domain (must run on Logits or Embed)
+        let bad_l2_probs = EMBED_PIPE.replace(
+            "    emb = l2_norm(squeezed, axis=0)",
+            "    probs = softmax(squeezed, axis=0)\n    emb = l2_norm(probs, axis=0)",
+        );
+        assert_eq!(
+            verify_input(&bad_l2_probs, EMBED_MANIFEST, true).unwrap_err().code,
+            "E_DOMAIN_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn batch_vision_ops_and_kernel_validators_enforce_bounds() {
+        use crate::kernels::{
+            checked_batch_image_byte_len, checked_batch_slice_range, validate_finite_vec_slice,
+            validate_topk_bounds_batch_slice,
+        };
+
+        assert_eq!(checked_batch_image_byte_len(4, 224, 224, 3), Some(602_112));
+        assert_eq!(checked_batch_image_byte_len(0, 224, 224, 3), None);
+        assert_eq!(checked_batch_slice_range(3, 4, 100), Some((300, 400)));
+        assert_eq!(checked_batch_slice_range(4, 4, 100), None);
+
+        assert!(validate_topk_bounds_batch_slice(&[1, 2, 3, 4], &[0.8, 0.2, 0.7, 0.3], 2, 2, 10).is_ok());
+        assert!(validate_topk_bounds_batch_slice(&[1, 2, 3, 4], &[0.8, 0.2, 0.3, 0.7], 2, 2, 10).is_err());
+        assert!(validate_finite_vec_slice(&[0.0, 1.0, -0.5], 3).is_ok());
+        assert!(validate_finite_vec_slice(&[0.0, f32::INFINITY, -0.5], 3).is_err());
     }
 }
