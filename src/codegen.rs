@@ -138,7 +138,7 @@ pub struct VideoInputSpec {
 pub fn classify_video_input(prog: &Program, manifest: &HostManifest) -> Option<VideoInputSpec> {
     for u in &prog.uses {
         if let Some(CapSpec::Input {
-            ty: ValueType::Tensor(t),
+            out_ty: ValueType::Tensor(t),
             ..
         }) = manifest.caps.get(&u.manifest_name)
         {
