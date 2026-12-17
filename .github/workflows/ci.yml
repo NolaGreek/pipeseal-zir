@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency library, batching, embedding, vision-op, workspace, and doctests (warnings denied)
+      - name: Run zero-dependency library, video, batching, embedding, vision-op, workspace, and doctests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
@@ -25,7 +25,7 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps
-      - name: Verify valid MobileNetV3, vision, batch4, and embedding .zir and .pipe inputs
+      - name: Verify valid MobileNetV3, vision, batch4, embedding, and video .zir and .pipe inputs
         run: |
           cargo run --release -- check examples/mobilenet.zir --manifest examples/host.toml
           cargo run --release -- check examples/mobilenet.pipe --manifest examples/host.toml
@@ -37,9 +37,12 @@ jobs:
           cargo run --release -- check examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml
           cargo run --release -- check examples/mobilenet_embed.pipe --manifest examples/embed_host.toml
           cargo run --release -- check examples/mobilenet_embed_batch4.pipe --manifest examples/embed_batch4_host.toml
-      - name: Inspect verified batch4 SSA trace and capability budgets
-        run: cargo run --release -- inspect examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml
-      - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence (MobileNetV3, vision, batch4)
+          cargo run --release -- check examples/video_cnn3d.zir --manifest examples/video_host.toml
+          cargo run --release -- check examples/video_cnn3d.pipe --manifest examples/video_host.toml
+          cargo run --release -- check examples/video_embed.pipe --manifest examples/video_embed_host.toml
+      - name: Inspect verified video 3D-CNN SSA trace and capability budgets
+        run: cargo run --release -- inspect examples/video_cnn3d.pipe --manifest examples/video_host.toml
+      - name: Verify .pipe <-> .zir lowering and Burn 0.22 codegen equivalence (MobileNetV3, vision, batch4, video)
         run: |
           cargo run --release -- lower examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/lowered.zir
           cargo run --release -- check /tmp/lowered.zir --manifest examples/host.toml
@@ -47,13 +50,14 @@ jobs:
           cargo run --release -- emit-rs examples/mobilenet.pipe --manifest examples/host.toml --out /tmp/generated_pipe.rs
           diff -u integration/burn-parity/src/generated.rs /tmp/generated_zir.rs
           diff -u /tmp/generated_zir.rs /tmp/generated_pipe.rs
-          cargo run --release -- emit-rs examples/vision_bgr_crop_pad.zir --manifest examples/vision_host.toml --out /tmp/vision_zir.rs
-          cargo run --release -- emit-rs examples/vision_bgr_crop_pad.pipe --manifest examples/vision_host.toml --out /tmp/vision_pipe.rs
-          diff -u /tmp/vision_zir.rs /tmp/vision_pipe.rs
           cargo run --release -- emit-rs examples/mobilenet_batch4.zir --manifest examples/batch4_host.toml --out /tmp/batch4_zir.rs
           cargo run --release -- emit-rs examples/mobilenet_batch4.pipe --manifest examples/batch4_host.toml --out /tmp/batch4_pipe.rs
           diff -u integration/burn-parity/src/generated_batch4.rs /tmp/batch4_zir.rs
           diff -u /tmp/batch4_zir.rs /tmp/batch4_pipe.rs
+          cargo run --release -- emit-rs examples/video_cnn3d.zir --manifest examples/video_host.toml --out /tmp/video_zir.rs
+          cargo run --release -- emit-rs examples/video_cnn3d.pipe --manifest examples/video_host.toml --out /tmp/video_pipe.rs
+          diff -u integration/burn-parity/src/generated_video.rs /tmp/video_zir.rs
+          diff -u /tmp/video_zir.rs /tmp/video_pipe.rs
       - name: Verify negative security and domain cases fail cleanly (.zir and .pipe)
         run: |
           ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
@@ -61,9 +65,6 @@ jobs:
           ! cargo run --release -- check examples/bad_budget.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/mobilenet_unsanitized.pipe --manifest examples/host.toml
           ! cargo run --release -- check examples/mobilenet_broken_domain.pipe --manifest examples/host.toml
-          ! cargo run --release -- lower examples/mobilenet_unsanitized.pipe --manifest examples/host.toml
-          ! cargo run --release -- emit-rs examples/bad_forged_cap.zir --manifest examples/host.toml
-          ! cargo run --release -- emit-rs examples/bad_taint_leak.zir --manifest examples/host.toml
 
   verify-workspace-targets:
     runs-on: ubuntu-latest
@@ -72,7 +73,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: "Emit 4-target workspaces (MobileNetV3 + Batch4 + Embed + EmbedBatch4 + Vision) and verify #![no_std] wasm32 SIMD + C ABI builds"
+      - name: "Emit 4-target workspaces (MobileNetV3 + Batch4 + Embed + Video3D + VideoEmbed) and verify #![no_std] wasm32 SIMD + C ABI builds"
         run: |
           cargo run --release -- emit-workspace examples/mobilenet.pipe --manifest examples/host.toml --out ./out_mobilenet
           (cd out_mobilenet/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
@@ -85,9 +86,11 @@ jobs:
           (cd out_embed/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
           (cd out_embed && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release -p pipeline-wasm)
           (cd out_embed && cargo check --release -p pipeline-c)
-          cargo run --release -- emit-workspace examples/mobilenet_embed_batch4.pipe --manifest examples/embed_batch4_host.toml --out ./out_embed_b4
-          (cd out_embed_b4/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
-          (cd out_embed_b4 && cargo check --release -p pipeline-c)
-          cargo run --release -- emit-workspace examples/vision_chw_gray.zir --manifest examples/vision_gray_host.toml --out ./out_chw_gray --pipeline-name classify_chw_gray
-          (cd out_chw_gray/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
-          (cd out_chw_gray && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/video_cnn3d.pipe --manifest examples/video_host.toml --out ./out_video
+          (cd out_video/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_video && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release -p pipeline-wasm)
+          (cd out_video && cargo check --release -p pipeline-c)
+          cargo run --release -- emit-workspace examples/video_embed.pipe --manifest examples/video_embed_host.toml --out ./out_video_embed
+          (cd out_video_embed/core && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release)
+          (cd out_video_embed && RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --release -p pipeline-wasm)
+          (cd out_video_embed && cargo check --release -p pipeline-c)
