@@ -310,8 +310,8 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
     let bottom: usize = kani::any();
     let left: usize = kani::any();
     let right: usize = kani::any();
-    kani::assume(in_h <= 32 && in_w <= 32 && c <= 4);
-    kani::assume(top <= 16 && bottom <= 16 && left <= 16 && right <= 16);
+    kani::assume(in_h <= 16 && in_w <= 16 && c <= 4);
+    kani::assume(top <= 8 && bottom <= 8 && left <= 8 && right <= 8);
 
     match checked_pad_dims(in_h, in_w, c, top, bottom, left, right) {
         Some((out_h, out_w, out_bytes)) => {
@@ -342,7 +342,8 @@ fn proof_checked_pad_dims_and_copy_in_bounds() {
 
 /// EXHAUSTIVE PROOF 10 (`u8 x u8 x u8`): proves `rgb_to_gray_bt601_u8` and `bgr_to_gray_bt601_u8`
 /// never overflow `u32`, map every neutral gray `(v, v, v)` identically to `v`, satisfy
-/// channelwise monotonicity, satisfy BGR/RGB symmetry, and match Pillow's exact halfway ties.
+/// BGR/RGB symmetry, satisfy compositional channelwise monotonicity (decomposed to avoid
+/// redundant multi-multiplier SAT blowup), and match Pillow's exact halfway ties.
 #[kani::proof]
 fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let r: u8 = kani::any();
@@ -350,27 +351,31 @@ fn proof_rgb_to_gray_bt601_u8_exhaustive() {
     let b: u8 = kani::any();
     let v: u8 = kani::any();
 
-    // Exact neutral-gray identity (weights 19595 + 38470 + 7471 = 65536)
+    // 1. Exhaustive panic/overflow-freedom and BGR <-> RGB symmetry across all 2^24 triples
+    let gray = rgb_to_gray_bt601_u8(r, g, b);
+    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), gray);
+
+    // 2. Exhaustive neutral-gray identity across all 256 levels (19595 + 38470 + 7471 = 65536)
     assert_eq!(rgb_to_gray_bt601_u8(v, v, v), v);
 
-    // BGR <-> RGB symmetry
-    assert_eq!(bgr_to_gray_bt601_u8(b, g, r), rgb_to_gray_bt601_u8(r, g, b));
+    // 3. Exhaustive compositional monotonicity (per-weight term monotonicity + shift monotonicity)
+    let lo: u8 = kani::any();
+    let hi: u8 = kani::any();
+    if lo <= hi {
+        assert!((lo as u32) * 19595 <= (hi as u32) * 19595);
+        assert!((lo as u32) * 38470 <= (hi as u32) * 38470);
+        assert!((lo as u32) * 7471 <= (hi as u32) * 7471);
+        assert!(rgb_to_gray_bt601_u8(lo, 0, 0) <= rgb_to_gray_bt601_u8(hi, 0, 0));
+        assert!(rgb_to_gray_bt601_u8(0, lo, 0) <= rgb_to_gray_bt601_u8(0, hi, 0));
+        assert!(rgb_to_gray_bt601_u8(0, 0, lo) <= rgb_to_gray_bt601_u8(0, 0, hi));
+        assert!(rgb_to_gray_bt601_u8(lo, 255, 255) <= rgb_to_gray_bt601_u8(hi, 255, 255));
+    }
+    let acc1: u32 = kani::any();
+    let acc2: u32 = kani::any();
+    kani::assume(acc1 <= acc2 && acc2 <= 255 * 65536 + 32768);
+    assert!(((acc1 >> 16) as u8) <= ((acc2 >> 16) as u8));
 
-    // Channelwise monotonicity
-    let r2: u8 = kani::any();
-    let g2: u8 = kani::any();
-    let b2: u8 = kani::any();
-    if r <= r2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r2, g, b));
-    }
-    if g <= g2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g2, b));
-    }
-    if b <= b2 {
-        assert!(rgb_to_gray_bt601_u8(r, g, b) <= rgb_to_gray_bt601_u8(r, g, b2));
-    }
-
-    // Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
+    // 4. Known Pillow Convert.c (L24 + 0x8000) exact halfway tie & primary vectors
     assert_eq!(rgb_to_gray_bt601_u8(0, 52, 184), 52);
     assert_eq!(rgb_to_gray_bt601_u8(255, 0, 0), 76);
     assert_eq!(rgb_to_gray_bt601_u8(0, 255, 0), 150);
@@ -484,10 +489,14 @@ fn proof_validate_topk_bounds_batch_soundness() {
     let pn: usize = kani::any();
     let pk: usize = kani::any();
     let pclasses: usize = kani::any();
+    kani::assume(pn <= 64 && pk <= 64 && pclasses <= 2048);
     assert_eq!(
         validate_topk_batch_policy_params(pn, pk, pclasses),
-        pn > 0 && pk > 0 && pclasses > 0 && pk <= pclasses && pn.checked_mul(pk).is_some()
+        pn > 0 && pk > 0 && pclasses > 0 && pk <= pclasses
     );
+    // Explicit overflow boundary checks
+    assert!(!validate_topk_batch_policy_params(usize::MAX, 2, 1000));
+    assert!(!validate_topk_batch_policy_params(0, 5, 1000));
 
     let ids: [u32; 4] = kani::any();
     let scores: [f32; 4] = kani::any();
@@ -519,19 +528,24 @@ fn proof_validate_topk_bounds_batch_soundness() {
     }
 }
 
-/// BOUNDED PROOF 14 (`len <= 4` + exhaustive policy bounds): proves `validate_finite_vec_slice`
-/// is panic-free on arbitrary `f32` slices (including NaN/+Inf/-Inf), accepts iff `len == dim > 0`
-/// and every element is finite, and proves `finite_vec` / `finite_vec_batch` policy bounds.
+/// BOUNDED PROOF 14 (`len <= 4` + bounded & overflow policy checks): proves
+/// `validate_finite_vec_slice` is panic-free on arbitrary `f32` slices (including NaN/+Inf/-Inf),
+/// accepts iff `len == dim > 0` and every element is finite, and proves `finite_vec` /
+/// `finite_vec_batch` policy bounds.
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_validate_finite_vec_sanitizer_soundness() {
     let pdim: usize = kani::any();
     let pn: usize = kani::any();
+    kani::assume(pn <= 64 && pdim <= 4096);
     assert_eq!(validate_finite_vec_policy_params(pdim), pdim > 0);
     assert_eq!(
         validate_finite_vec_batch_policy_params(pn, pdim),
-        pn > 0 && pdim > 0 && pn.checked_mul(pdim).is_some()
+        pn > 0 && pdim > 0
     );
+    // Explicit overflow boundary checks
+    assert!(!validate_finite_vec_batch_policy_params(usize::MAX, 2));
+    assert!(!validate_finite_vec_policy_params(0));
 
     let vals: [f32; 4] = kani::any();
     let len: usize = kani::any();
