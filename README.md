@@ -7,7 +7,7 @@
 Zero-dependency Rust **library (`pipeseal_zir`) and CLI (`zir`)** unifying high-level **`.pipe` lowering**, capability-gated taint-tracked **tensor SSA IR (`.zir`)**, basic **vision preprocessing ops**, **static fixed-batch (`N > 1`) & reusable-session heterogeneous `run_batch`**, **`@l2_norm` finite-vector embeddings**, **rank-5 video clips & bounded `T`-frame streaming ring buffers**, deterministic **4-target Burn 0.22 + PyO3 0.30 + C ABI + `wasm-bindgen` SIMD code generation**, and **19 Kani `0.68.0` symbolic proofs** (`#![forbid(unsafe_code)]`).
 
 > **Ecosystem Overview**
-> - **[`pipeseal`](https://github.com/NolaGreek/pipeseal) (`v0.4.0`):** User-facing Python-syntax DSL for ML inference pipelines (compiles via `pipeseal-zir`).
+> - **[`pipeseal`](https://github.com/NolaGreek/pipeseal) (`v0.4.1`):** User-facing Python-syntax DSL for ML inference pipelines (compiles via `pipeseal-zir`).
 > - **[`pipeseal-zir`](https://github.com/NolaGreek/pipeseal-zir) (`v0.6.0`):** Zero-dependency Rust SSA compiler, static verifier, Kani-proved core, and 4-target code generator powering `pipeseal`.
 > - **[`zir-agent`](https://github.com/NolaGreek/zir-agent) (`v1.3.0`):** Independent, standalone AI-agent 2-axis IFC security gate, 3-lock `SessionState`, and MCP policy proxy built with the same formal-verification approach.
 
